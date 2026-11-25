@@ -1,0 +1,89 @@
+namespace ScCrewmate.Core;
+
+/// <summary>One key press or release seen by the keyboard listener.</summary>
+/// <param name="VirtualKey">Windows virtual-key code.</param>
+/// <param name="IsDown">True for a press, false for a release.</param>
+/// <param name="IsInjected">True when software produced the event, including ScCrewmate itself.</param>
+/// <param name="AltDown">True when an Alt key was held.</param>
+public readonly record struct KeyEvent(int VirtualKey, bool IsDown, bool IsInjected = false, bool AltDown = false);
+
+/// <summary>Windows virtual-key codes for the keys ScCrewmate listens for.</summary>
+public static class VirtualKeys
+{
+    public const int Enter = 0x0D;
+    public const int Escape = 0x1B;
+    public const int Up = 0x26;
+    public const int D5 = 0x35;
+    public const int S = 0x53;
+    public const int T = 0x54;
+    public const int W = 0x57;
+    public const int LeftShift = 0xA0;
+    public const int RightShift = 0xA1;
+    public const int LeftControl = 0xA2;
+    public const int RightControl = 0xA3;
+}
+
+/// <summary>Keyboard scan codes for the keys ScCrewmate presses. Games read scan codes.</summary>
+public static class ScanCodes
+{
+    public const ushort D5 = 0x06;
+    public const ushort W = 0x11;
+    public const ushort T = 0x14;
+    public const ushort LeftAlt = 0x38;
+}
+
+/// <summary>Presses and releases keys in the focused window.</summary>
+public interface IKeyboardOutput
+{
+    void KeyDown(ushort scanCode);
+
+    void KeyUp(ushort scanCode);
+}
+
+/// <summary>Reports the title of the window that has keyboard focus.</summary>
+public interface IForegroundWindow
+{
+    string? Title { get; }
+}
+
+/// <summary>
+/// Matches window titles against patterns, ignoring case. A pattern matches the whole title.
+/// A leading or trailing <c>*</c> matches any text, so <c>*Moonlight*</c> matches a title
+/// that contains "Moonlight".
+/// </summary>
+public sealed class WindowMatcher(IEnumerable<string> patterns)
+{
+    private readonly string[] _patterns = [.. patterns.Select(p => p.Trim()).Where(p => p.Length > 0)];
+
+    /// <summary>Parses a semicolon-separated pattern list such as <c>Star Citizen;*Moonlight*</c>.</summary>
+    public static WindowMatcher Parse(string patterns) => new(patterns.Split(';'));
+
+    public bool Matches(string? title)
+    {
+        if (string.IsNullOrEmpty(title))
+        {
+            return false;
+        }
+
+        foreach (var pattern in _patterns)
+        {
+            var open = pattern.StartsWith('*');
+            var close = pattern.Length > 1 && pattern.EndsWith('*');
+            var text = pattern.Trim('*');
+            var matched = (open, close) switch
+            {
+                (true, true) => title.Contains(text, StringComparison.OrdinalIgnoreCase),
+                (true, false) => title.EndsWith(text, StringComparison.OrdinalIgnoreCase),
+                (false, true) => title.StartsWith(text, StringComparison.OrdinalIgnoreCase),
+                _ => title.Equals(text, StringComparison.OrdinalIgnoreCase),
+            };
+
+            if (matched)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}

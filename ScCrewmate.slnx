@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ScCrewmate.Agent/ScCrewmate.Agent.csproj" />
+    <Project Path="src/ScCrewmate.Core/ScCrewmate.Core.csproj" />
+    <Project Path="src/ScCrewmate.Remote/ScCrewmate.Remote.csproj" />
+    <Project Path="src/ScCrewmate.Telemetry/ScCrewmate.Telemetry.csproj" />
+    <Project Path="src/ScCrewmate.Windows/ScCrewmate.Windows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ScCrewmate.Tests/ScCrewmate.Tests.csproj" />
+  </Folder>
+</Solution>
