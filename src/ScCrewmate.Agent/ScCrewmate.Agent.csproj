@@ -11,6 +11,9 @@
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <ProjectReference Include="..\ScCrewmate.Core\ScCrewmate.Core.csproj" />
     <ProjectReference Include="..\ScCrewmate.Windows\ScCrewmate.Windows.csproj" />
+    <Content Include="models\hud-yolo11n-crop512.onnx">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 
 </Project>

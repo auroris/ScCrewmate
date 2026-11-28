@@ -58,11 +58,14 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
     }
 
     /// <summary>
-    /// Searches standard locations for <see cref="DefaultModelFileName"/> (next to the executable or under the repo's
-    /// captures/hud-detector/yolo_crop512 directory).
+    /// Searches standard locations for <see cref="DefaultModelFileName"/> (bundled under models/ next to the executable,
+    /// directly beside the executable, or under the repo's agent models / local training output directories).
     /// </summary>
     public static string? FindDefaultModelPath()
     {
+        string inOutputModels = Path.Combine(AppContext.BaseDirectory, "models", DefaultModelFileName);
+        if (File.Exists(inOutputModels)) return inOutputModels;
+
         string besideExe = Path.Combine(AppContext.BaseDirectory, DefaultModelFileName);
         if (File.Exists(besideExe)) return besideExe;
 
@@ -70,8 +73,12 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
         {
             for (var folder = new DirectoryInfo(start); folder is not null; folder = folder.Parent)
             {
-                string candidate = Path.Combine(folder.FullName, "captures", "hud-detector", "yolo_crop512", DefaultModelFileName);
-                if (File.Exists(candidate)) return candidate;
+                string repoModel = Path.Combine(folder.FullName, "src", "ScCrewmate.Agent", "models", DefaultModelFileName);
+                if (File.Exists(repoModel)) return repoModel;
+
+                string trainingOutput = Path.Combine(folder.FullName, "captures", "hud-detector", "yolo_crop512", DefaultModelFileName);
+                if (File.Exists(trainingOutput)) return trainingOutput;
+
                 if (File.Exists(Path.Combine(folder.FullName, "ScCrewmate.slnx"))) break;
             }
         }
