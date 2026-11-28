@@ -21,6 +21,73 @@ switch (options.Get("target-color", "auto").ToLowerInvariant())
         return 1;
 }
 
+var detectorOption = options.Get("detector", "auto").ToLowerInvariant();
+HudDetectionMode detectionMode;
+bool requireModel;
+switch (detectorOption)
+{
+    case "auto":
+        detectionMode = HudDetectionMode.Hybrid;
+        requireModel = false;
+        break;
+    case "hybrid":
+        detectionMode = HudDetectionMode.Hybrid;
+        requireModel = true;
+        break;
+    case "yolo":
+        detectionMode = HudDetectionMode.YoloOnly;
+        requireModel = true;
+        break;
+    case "rules":
+        detectionMode = HudDetectionMode.RulesOnly;
+        requireModel = false;
+        break;
+    default:
+        Console.Error.WriteLine("--detector takes auto, hybrid, yolo or rules.");
+        return 1;
+}
+
+string? requestedModel = options.Get("model");
+OnnxYoloHudDetector? neuralDetector = null;
+string detectorSummary = "rules";
+if (!bindMode && detectionMode != HudDetectionMode.RulesOnly)
+{
+    string? modelPath = string.IsNullOrWhiteSpace(requestedModel)
+        ? OnnxYoloHudDetector.FindDefaultModelPath()
+        : requestedModel;
+    if (modelPath is null || !File.Exists(modelPath))
+    {
+        if (requireModel || !string.IsNullOrWhiteSpace(requestedModel))
+        {
+            Console.Error.WriteLine($"YOLO ONNX model not found ({modelPath ?? OnnxYoloHudDetector.DefaultModelFileName}). Pass --model <path> or --detector rules.");
+            return 1;
+        }
+        detectionMode = HudDetectionMode.RulesOnly;
+        detectorSummary = "rules (YOLO model not found)";
+    }
+    else
+    {
+        try
+        {
+            Console.WriteLine($"Loading YOLO11n 512px detector ({Path.GetFileName(modelPath)})...");
+            neuralDetector = new OnnxYoloHudDetector(modelPath);
+            detectorSummary = $"{(detectionMode == HudDetectionMode.YoloOnly ? "yolo" : "hybrid")} (YOLO11n 512px, {neuralDetector.ProviderName})";
+        }
+        catch (Exception error)
+        {
+            if (requireModel)
+            {
+                Console.Error.WriteLine($"Failed to load YOLO ONNX model '{modelPath}': {error.Message}");
+                return 1;
+            }
+            Console.Error.WriteLine($"Warning: failed to load YOLO model ({error.Message}); falling back to rules.");
+            detectionMode = HudDetectionMode.RulesOnly;
+            detectorSummary = "rules (YOLO load failed)";
+        }
+    }
+}
+using var neuralDetectorLifetime = neuralDetector;
+
 VJoyDevice? joystick = null;
 ITargetingOutput targeting;
 switch (controls)
@@ -78,7 +145,7 @@ var features = new FeatureSet(
 var foreground = new ForegroundWindow();
 var receiver = new KeyMirrorReceiver(targeting, foreground, gameWindow);
 
-using var capture = new TurretCapture(gameWindow, targetColor);
+using var capture = new TurretCapture(gameWindow, targetColor, neuralDetector, detectionMode);
 var gunner = joystick is null ? null : new TurretGunner(joystick, capture.Read, () => gameWindow.Matches(foreground.Title), trackingMode);
 if (gunner is null)
 {
@@ -126,6 +193,7 @@ catch (SocketException error)
 }
 
 var title = $"ScCrewmate agent (alt PC), controls: {(joystick is null ? "keyboard" : "vJoy")}";
+title += $"{Environment.NewLine}Detector: {detectorSummary}";
 if (targetColor.HasValue) title += $"{Environment.NewLine}Selected marker color: {targetColor}";
 var logFolder = RunLogFolder();
 var logPath = Path.Combine(logFolder, $"turret-{DateTime.UtcNow:yyyyMMdd-HHmmss-fffffff}Z-{trackingMode.ToString().ToLowerInvariant()}.csv");
@@ -202,10 +270,11 @@ async Task ReadTurretAsync(TurretGunner controller, CancellationToken stop)
                 log = null;
             }
             var (cue, firing, paused) = controller.Status;
+            var neuralTag = sample.Sight.NeuralDetection ? " [YOLO]" : "";
             var tracking = cue switch
             {
-                TargetCue.DirectionArrow => "following arrow",
-                TargetCue.Brackets => "tracking brackets",
+                TargetCue.DirectionArrow => $"following arrow{neuralTag}",
+                TargetCue.Brackets => $"tracking brackets{neuralTag}",
                 TargetCue.LockReticle => "tracking green lock",
                 TargetCue.Predicted => "following nameplate prediction",
                 _ => sample.Steering switch

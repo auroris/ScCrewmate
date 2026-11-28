@@ -33,7 +33,11 @@ public readonly record struct TrackDecision(
 /// partial occlusions, higher bar outside to reject spurious flashes), and two-frame confirmation.
 /// Shared by both the rule-based HUD reader and neural (YOLO/ONNX) HUD detectors.
 /// </summary>
-public sealed class TargetTrackFilter(double acquireConfidence = 0.45, double continueConfidence = 0.15)
+public sealed class TargetTrackFilter(
+    double acquireConfidence = 0.45,
+    double continueConfidence = 0.15,
+    double? arrowAcquireConfidence = null,
+    double? arrowContinueConfidence = null)
 {
     private const double Alpha = 0.65;
     private const double Beta = 0.30;
@@ -55,6 +59,11 @@ public sealed class TargetTrackFilter(double acquireConfidence = 0.45, double co
 
     private readonly double _acquireConfidence = acquireConfidence;
     private readonly double _continueConfidence = Math.Min(continueConfidence, acquireConfidence);
+    private readonly double _arrowAcquireConfidence = arrowAcquireConfidence ?? acquireConfidence;
+    private readonly double _arrowContinueConfidence = Math.Min(arrowContinueConfidence ?? continueConfidence, arrowAcquireConfidence ?? acquireConfidence);
+
+    private double AcquireThreshold(TargetCue cue) => cue == TargetCue.DirectionArrow ? _arrowAcquireConfidence : _acquireConfidence;
+    private double ContinueThreshold(TargetCue cue) => cue == TargetCue.DirectionArrow ? _arrowContinueConfidence : _continueConfidence;
 
     private sealed class TrackState
     {
@@ -87,6 +96,19 @@ public sealed class TargetTrackFilter(double acquireConfidence = 0.45, double co
     }
 
     /// <summary>
+    /// Returns the motion-predicted locality of either the active confirmed track or an in-flight tentative track,
+    /// used to position a moving native-resolution neural crop before cold-start confirmation completes.
+    /// </summary>
+    public TrackLocality? PredictSearchLocality(long now)
+    {
+        if (PredictLocality(now) is { } confirmed) return confirmed;
+        if (_tentative is not { } tentative) return null;
+        double dt = ElapsedSeconds(tentative.LastSeenAt, now);
+        if (dt < 0 || dt > MaxConfirmGapSec) return null;
+        return BuildLocality(tentative, dt, confirmed: false);
+    }
+
+    /// <summary>
     /// Evaluates frame candidates against the active track's predicted locality and tentative confirmation state.
     /// Prefers candidates nearest the predicted position and rejects single-frame spurious jumps/flashes.
     /// </summary>
@@ -104,7 +126,7 @@ public sealed class TargetTrackFilter(double acquireConfidence = 0.45, double co
 
             // 1. Prefer the candidate inside the predicted locality nearest to the predicted position.
             //    Accept lower confidence here because partial occlusions drop raw score at the expected location.
-            TargetCandidate? matched = SelectBestInLocality(candidates, locality, active.Size, _continueConfidence);
+            TargetCandidate? matched = SelectBestInLocality(candidates, locality, active.Size);
             if (matched is { } hit)
             {
                 UpdateTrack(active, hit, now, dt);
@@ -115,7 +137,7 @@ public sealed class TargetTrackFilter(double acquireConfidence = 0.45, double co
             // 2. Smooth arrow -> on-screen ship handoff when an immediate-confirm ship box appears.
             if (active.Cue == TargetCue.DirectionArrow)
             {
-                TargetCandidate? immediateShip = SelectStrongestImmediateShip(candidates, active.Color, _acquireConfidence);
+                TargetCandidate? immediateShip = SelectStrongestImmediateShip(candidates, active.Color);
                 if (immediateShip is { } ship)
                 {
                     _confirmed = CreateTrack(ship, now, hits: 2);
@@ -152,7 +174,7 @@ public sealed class TargetTrackFilter(double acquireConfidence = 0.45, double co
                 BuildLocality(promoted, 0, confirmed: true), IsConfirmed: true, RejectedSpurious: false);
         }
 
-        var bestImmediate = SelectUniqueImmediate(candidates, _acquireConfidence);
+        var bestImmediate = SelectUniqueImmediate(candidates);
         if (bestImmediate is { } instant)
         {
             _confirmed = CreateTrack(instant, now, hits: 2);
@@ -176,8 +198,8 @@ public sealed class TargetTrackFilter(double acquireConfidence = 0.45, double co
     private static bool CompatibleColor(TargetMarkerColor? trackColor, TargetMarkerColor? candidateColor) =>
         !trackColor.HasValue || !candidateColor.HasValue || trackColor == candidateColor;
 
-    private static TargetCandidate? SelectBestInLocality(ReadOnlySpan<TargetCandidate> candidates, TrackLocality locality,
-        double? previousSize, double minConfidence)
+    private TargetCandidate? SelectBestInLocality(ReadOnlySpan<TargetCandidate> candidates, TrackLocality locality,
+        double? previousSize)
     {
         TargetCandidate? best = null;
         double bestCost = double.MaxValue;
@@ -185,7 +207,7 @@ public sealed class TargetTrackFilter(double acquireConfidence = 0.45, double co
 
         foreach (var c in candidates)
         {
-            if (c.Confidence < minConfidence) continue;
+            if (c.Confidence < ContinueThreshold(c.Cue)) continue;
             if (!CompatibleCue(locality.Cue, c.Cue) || !CompatibleColor(locality.Color, c.Color)) continue;
             if (previousSize is { } prevSize && c.Size is { } curSize && Math.Abs(curSize - prevSize) > prevSize * 0.45) continue;
 
@@ -206,26 +228,25 @@ public sealed class TargetTrackFilter(double acquireConfidence = 0.45, double co
         return best;
     }
 
-    private static TargetCandidate? SelectStrongestImmediateShip(ReadOnlySpan<TargetCandidate> candidates, TargetMarkerColor? color,
-        double minConfidence)
+    private TargetCandidate? SelectStrongestImmediateShip(ReadOnlySpan<TargetCandidate> candidates, TargetMarkerColor? color)
     {
         TargetCandidate? best = null;
         foreach (var c in candidates)
         {
-            if (!c.ImmediateConfirm || c.Confidence < minConfidence || c.Cue is not (TargetCue.Brackets or TargetCue.LockReticle)) continue;
+            if (!c.ImmediateConfirm || c.Confidence < AcquireThreshold(c.Cue) || c.Cue is not (TargetCue.Brackets or TargetCue.LockReticle)) continue;
             if (!CompatibleColor(color, c.Color)) continue;
             if (best is null || c.Confidence > best.Value.Confidence) best = c;
         }
         return best;
     }
 
-    private static TargetCandidate? SelectUniqueImmediate(ReadOnlySpan<TargetCandidate> candidates, double minConfidence)
+    private TargetCandidate? SelectUniqueImmediate(ReadOnlySpan<TargetCandidate> candidates)
     {
         TargetCandidate? best = null;
         int immediateCount = 0;
         foreach (var c in candidates)
         {
-            if (!c.ImmediateConfirm || c.Confidence < minConfidence) continue;
+            if (!c.ImmediateConfirm || c.Confidence < AcquireThreshold(c.Cue)) continue;
             immediateCount++;
             if (best is null || c.Confidence > best.Value.Confidence) best = c;
         }
@@ -243,7 +264,7 @@ public sealed class TargetTrackFilter(double acquireConfidence = 0.45, double co
         double bestDist = confirmRadius * confirmRadius;
         foreach (var c in candidates)
         {
-            if (c.Confidence < _acquireConfidence) continue;
+            if (c.Confidence < AcquireThreshold(c.Cue)) continue;
             if (!CompatibleCue(pending.Cue, c.Cue) || !CompatibleColor(pending.Color, c.Color)) continue;
             if (pending.Size is { } s0 && c.Size is { } s1 && Math.Abs(s1 - s0) > s0 * 0.35) continue;
             double dx = c.X - pending.X, dy = c.Y - pending.Y;
@@ -275,10 +296,18 @@ public sealed class TargetTrackFilter(double acquireConfidence = 0.45, double co
     private bool SeedTentative(ReadOnlySpan<TargetCandidate> candidates, long now)
     {
         TargetCandidate? best = null;
+        double bestMargin = -1;
         foreach (var c in candidates)
         {
-            if (c.Confidence < _acquireConfidence) continue;
-            if (best is null || c.Confidence > best.Value.Confidence) best = c;
+            double threshold = AcquireThreshold(c.Cue);
+            if (c.Confidence < threshold) continue;
+            // Prefer brackets over direction arrows when both are present at cold start, and compare margin above threshold.
+            double margin = (c.Cue == TargetCue.Brackets ? 1.0 : 0.0) + (c.Confidence - threshold);
+            if (best is null || margin > bestMargin)
+            {
+                bestMargin = margin;
+                best = c;
+            }
         }
         _tentative = best is { } b ? CreateTrack(b, now, hits: 1) : null;
         return _tentative is not null;

@@ -14,13 +14,17 @@ using WinRT;
 namespace ScCrewmate.Windows;
 
 /// <summary>Reads fresh Windows Graphics Capture frames of the focused game client at 1080p HUD scale.</summary>
-public sealed class TurretCapture(WindowMatcher gameWindow, TargetMarkerColor? selectedColor = null) : IDisposable
+public sealed class TurretCapture(
+    WindowMatcher gameWindow,
+    TargetMarkerColor? selectedColor = null,
+    INeuralHudDetector? neuralDetector = null,
+    HudDetectionMode detectionMode = HudDetectionMode.Hybrid) : IDisposable
 {
     private const int Height = 1080;
     private const int MaxFrameAgeMilliseconds = 150;
     private const DirectXPixelFormat Format = DirectXPixelFormat.B8G8R8A8UIntNormalized;
     private readonly object _arrival = new();
-    private readonly TurretHud _hud = new(selectedColor);
+    private readonly TurretHud _hud = new(selectedColor, neuralDetector, detectionMode);
     private IDirect3DDevice? _device;
     private Direct3D11CaptureFramePool? _pool;
     private GraphicsCaptureSession? _session;

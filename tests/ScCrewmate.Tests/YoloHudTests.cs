@@ -1,0 +1,267 @@
+using System.Diagnostics;
+using ScCrewmate.Core;
+
+namespace ScCrewmate.Tests;
+
+public sealed class YoloHudTests
+{
+    private const int Width = 1920;
+    private const int Height = 1080;
+
+    [Fact]
+    public void MovingCropOriginTracksAnywhereOnScreenWithoutCenterLockIn()
+    {
+        Assert.Equal((0, 0), YoloCropHelper.ComputeCropOrigin(Width, Height, 50, 40));
+        Assert.Equal((Width - 512, Height - 512), YoloCropHelper.ComputeCropOrigin(Width, Height, 1890, 1050));
+        Assert.Equal((1400 - 256, 300 - 256), YoloCropHelper.ComputeCropOrigin(Width, Height, 1400, 300));
+    }
+
+    [Fact]
+    public void SweepTilesCoverEntireScreenWithOverlap()
+    {
+        var tiles = YoloCropHelper.ComputeSweepTiles(Width, Height);
+        Assert.Equal(12, tiles.Length);
+        Assert.Contains((0, 0), tiles);
+        Assert.Contains((Width - 512, Height - 512), tiles);
+
+        // Verify every pixel of 1920x1080 is inside at least one tile.
+        for (int y = 0; y < Height; y += 37)
+        for (int x = 0; x < Width; x += 41)
+        {
+            Assert.Contains(tiles, t => x >= t.Left && x < t.Left + 512 && y >= t.Top && y < t.Top + 512);
+        }
+
+        // Verify ultrawide scales automatically too.
+        var ultrawide = YoloCropHelper.ComputeSweepTiles(2560, 1080);
+        Assert.True(ultrawide.Length > 12);
+        Assert.Contains((2560 - 512, 1080 - 512), ultrawide);
+    }
+
+    [Fact]
+    public void PackCropNchwSeparatesRgbPlanesAtArbitraryOffset()
+    {
+        var frame = new int[Width * Height];
+        const int left = 700, top = 300;
+        const int px = 123, py = 45;
+        frame[(top + py) * Width + (left + px)] = unchecked((int)0xFF_CC_66_33); // R=0xCC, G=0x66, B=0x33
+
+        var buffer = new float[YoloCropHelper.TileFloats];
+        YoloCropHelper.PackCropNchw(frame, Width, left, top, buffer, batchIndex: 0);
+
+        int idx = py * YoloCropHelper.CropSize + px;
+        Assert.Equal(0xCC / 255f, buffer[idx], 5);
+        Assert.Equal(0x66 / 255f, buffer[YoloCropHelper.TilePlanePixels + idx], 5);
+        Assert.Equal(0x33 / 255f, buffer[2 * YoloCropHelper.TilePlanePixels + idx], 5);
+    }
+
+    [Fact]
+    public void DecodeBatchOutputAppliesTileOffsetsEdgeFilterArrowRingAndNms()
+    {
+        // Two overlapping tiles, 4 anchors each, layout [2, 6, 4].
+        const int batch = 2, channels = 6, anchors = 4;
+        var output = new float[batch * channels * anchors];
+
+        void Set(int b, int a, float cx, float cy, float w, float h, float arrowScore, float bracketScore)
+        {
+            int o = b * channels * anchors;
+            output[o + a] = cx;
+            output[o + anchors + a] = cy;
+            output[o + 2 * anchors + a] = w;
+            output[o + 3 * anchors + a] = h;
+            output[o + 4 * anchors + a] = arrowScore;
+            output[o + 5 * anchors + a] = bracketScore;
+        }
+
+        var origins = new (int Left, int Top)[] { (469, 284), (938, 284) };
+
+        // Tile 0, anchor 0: valid bracket at global (960, 540), conf 0.80
+        Set(0, 0, 960 - 469, 540 - 284, 72, 72, 0.01f, 0.80f);
+        // Tile 1, anchor 0: overlapping duplicate of same bracket at global (964, 542), lower conf 0.65 -> suppressed by NMS
+        Set(1, 0, 964 - 938, 542 - 284, 70, 70, 0.01f, 0.65f);
+        // Tile 0, anchor 1: clipped right on tile edge (cx=3 < 6) -> rejected in multi-tile sweep
+        Set(0, 1, 3, 200, 50, 50, 0.01f, 0.90f);
+        // Tile 1, anchor 2: valid bearing arrow at global (960 + 150, 540), radius=150 (in [96, 255])
+        Set(1, 2, 1110 - 938, 540 - 284, 38, 38, 0.42f, 0.01f);
+        // Tile 1, anchor 1: spurious arrow far outside bearing ring at global (1400, 540), radius=440 -> rejected
+        Set(1, 1, 1400 - 938, 540 - 284, 38, 38, 0.70f, 0.01f);
+
+        var dets = YoloCropHelper.DecodeBatchOutput(output, batch, channels, anchors, origins, Width, Height);
+
+        Assert.Equal(2, dets.Count);
+        Assert.Equal(TargetCue.Brackets, dets[0].Cue);
+        Assert.Equal(960, dets[0].X, 1);
+        Assert.Equal(540, dets[0].Y, 1);
+        Assert.Equal(TargetCue.DirectionArrow, dets[1].Cue);
+        Assert.Equal(1110, dets[1].X, 1);
+        Assert.Equal(540, dets[1].Y, 1);
+    }
+
+    [Fact]
+    public void HybridModeUsesMovingCropAndLowerContinuationThresholdOnRuleDropout()
+    {
+        var mock = new StubNeuralDetector();
+        var hud = new TurretHud(TargetMarkerColor.Red, mock, HudDetectionMode.Hybrid);
+        long t0 = 10_000_000;
+        long frameStep = Stopwatch.Frequency / 30;
+
+        // Frame 1 & 2: confirm unnamed red brackets in rule-based detector.
+        var frameWithSightAndShip = BuildSyntheticFrame(sightGreen: false, redShipAt: (1060, 540));
+        _ = hud.Read(frameWithSightAndShip, Width, Height, t0);
+        var s2 = hud.Read(frameWithSightAndShip, Width, Height, t0 + frameStep);
+        Assert.Equal(AimRing.Idle, s2.Ring);
+        Assert.Equal(TargetCue.Brackets, s2.Cue);
+        Assert.False(s2.NeuralDetection);
+        int cropsBefore = mock.CropCalls;
+        int sweepsBefore = mock.SweepCalls;
+
+        // Frame 3: confirmed rule-based track stays active -> neural detector NOT called (0 ms overhead).
+        var s3 = hud.Read(frameWithSightAndShip, Width, Height, t0 + 2 * frameStep);
+        Assert.Equal(TargetCue.Brackets, s3.Cue);
+        Assert.False(s3.NeuralDetection);
+        Assert.Equal(cropsBefore, mock.CropCalls);
+        Assert.Equal(sweepsBefore, mock.SweepCalls);
+
+        // Frame 4: ship brackets partially occluded so rule-based misses -> hybrid invokes ONE moving 512x512 crop
+        // right on the predicted locality and accepts a lower continuation confidence (0.28 < 0.50 acquire, >= 0.21 continue)!
+        var frameOccluded = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        mock.NextCropDetections = [new NeuralHudDetection(1066, 542, TargetCue.Brackets, Confidence: 0.28, SizePx: 54)];
+        var s4 = hud.Read(frameOccluded, Width, Height, t0 + 3 * frameStep);
+
+        Assert.Equal(TargetCue.Brackets, s4.Cue);
+        Assert.True(s4.NeuralDetection);
+        Assert.Equal(cropsBefore + 1, mock.CropCalls);
+        Assert.Equal(sweepsBefore, mock.SweepCalls);
+        Assert.InRange(mock.LastCropCenter.X, 1020, 1100);
+        Assert.InRange(mock.LastCropCenter.Y, 500, 580);
+    }
+
+    [Fact]
+    public void YoloOnlyModeRequiresTwoFramesOnColdStartThenFollowsWithMovingCrop()
+    {
+        var mock = new StubNeuralDetector();
+        var hud = new TurretHud(selectedColor: null, mock, HudDetectionMode.YoloOnly);
+        var frame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        long t0 = 20_000_000;
+        long frameStep = Stopwatch.Frequency / 30; // ~33 ms
+
+        // Frame 1 (cold start): runs full-screen sweep; single detection seeds tentative track (withheld to reject flashes).
+        mock.NextSweepDetections = [new NeuralHudDetection(1420, 340, TargetCue.Brackets, Confidence: 0.72, SizePx: 64)];
+        var s1 = hud.Read(frame, Width, Height, t0);
+        Assert.Equal(AimRing.Idle, s1.Ring);
+        Assert.Equal(TargetCue.None, s1.Cue);
+        Assert.Equal(1, mock.SweepCalls);
+        Assert.Equal(0, mock.CropCalls);
+
+        // Frame 2: tentative anchor positions a single moving 512x512 crop at (1420, 340) (far off-center!),
+        // confirms the target on frame 2 without another full-screen sweep!
+        mock.NextCropDetections = [new NeuralHudDetection(1430, 344, TargetCue.Brackets, Confidence: 0.68, SizePx: 64)];
+        var s2 = hud.Read(frame, Width, Height, t0 + frameStep);
+        Assert.Equal(TargetCue.Brackets, s2.Cue);
+        Assert.True(s2.NeuralDetection);
+        Assert.Equal(1, mock.SweepCalls);
+        Assert.Equal(1, mock.CropCalls);
+        Assert.InRange(mock.LastCropCenter.X, 1410, 1430);
+        Assert.InRange(mock.LastCropCenter.Y, 330, 350);
+
+        // Frame 3: moving target partially dims to confidence 0.25 -> accepted inside predicted locality!
+        mock.NextCropDetections = [new NeuralHudDetection(1442, 349, TargetCue.Brackets, Confidence: 0.25, SizePx: 64)];
+        var s3 = hud.Read(frame, Width, Height, t0 + 2 * frameStep);
+        Assert.Equal(TargetCue.Brackets, s3.Cue);
+        Assert.True(s3.NeuralDetection);
+        Assert.Equal(1, mock.SweepCalls);
+        Assert.Equal(2, mock.CropCalls);
+    }
+
+    [Fact]
+    public void GreenRingSuppressesSpuriousNeuralBearingArrows()
+    {
+        var mock = new StubNeuralDetector();
+        var hud = new TurretHud(selectedColor: null, mock, HudDetectionMode.YoloOnly);
+        var greenFrame = BuildSyntheticFrame(sightGreen: true, redShipAt: null);
+        long t0 = 30_000_000;
+        long frameStep = Stopwatch.Frequency / 30;
+
+        mock.NextSweepDetections = [new NeuralHudDetection(1110, 540, TargetCue.DirectionArrow, Confidence: 0.85, SizePx: 36)];
+        mock.NextCropDetections = mock.NextSweepDetections;
+        var s1 = hud.Read(greenFrame, Width, Height, t0);
+        var s2 = hud.Read(greenFrame, Width, Height, t0 + 3 * frameStep);
+
+        Assert.Equal(AimRing.Green, s1.Ring);
+        Assert.Equal(TargetCue.None, s1.Cue);
+        Assert.Equal(TargetCue.None, s2.Cue);
+    }
+
+    private static int[] BuildSyntheticFrame(bool sightGreen, (int X, int Y)? redShipAt)
+    {
+        var pixels = new int[Width * Height];
+        const int cx = Width / 2, cy = Height / 2;
+        int ringColor = sightGreen ? unchecked((int)0xFF_20_E8_20) : unchecked((int)0xFF_90_A8_B8);
+        int barColor = unchecked((int)0xFF_C8_D8_E0);
+
+        // Draw 57 px sight ring
+        for (int a = 0; a < 360; a++)
+        {
+            double rad = a * Math.PI / 180.0;
+            int x = cx + (int)Math.Round(57 * Math.Cos(rad));
+            int y = cy + (int)Math.Round(57 * Math.Sin(rad));
+            for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+                pixels[(y + dy) * Width + (x + dx)] = ringColor;
+        }
+        // Draw four cardinal sight bars at offset +/- 52
+        for (int t = -12; t <= 12; t++)
+        for (int w = -2; w <= 2; w++)
+        {
+            pixels[(cy - 52 + w) * Width + (cx + t)] = barColor;
+            pixels[(cy + 52 + w) * Width + (cx + t)] = barColor;
+            pixels[(cy + t) * Width + (cx - 52 + w)] = barColor;
+            pixels[(cy + t) * Width + (cx + 52 + w)] = barColor;
+        }
+
+        // Optional simple red chevrons matching FindBrackets (left, right, bottom)
+        if (redShipAt is { } ship)
+        {
+            int red = unchecked((int)0xFF_E0_28_20);
+            DrawChevron(pixels, ship.X - 24, ship.Y, 1, 0, red);
+            DrawChevron(pixels, ship.X + 24, ship.Y, -1, 0, red);
+            DrawChevron(pixels, ship.X, ship.Y + 24, 0, -1, red);
+        }
+        return pixels;
+    }
+
+    private static void DrawChevron(int[] pixels, int x, int y, int inX, int inY, int color)
+    {
+        // Tangent vector perpendicular to inward normal (arm length >= 6 to match IsChevron)
+        int tx = -inY, ty = inX;
+        for (int step = 0; step <= 7; step++)
+        {
+            pixels[(y + step * inY + step * ty) * Width + (x + step * inX + step * tx)] = color;
+            pixels[(y + step * inY - step * ty) * Width + (x + step * inX - step * tx)] = color;
+        }
+    }
+
+    private sealed class StubNeuralDetector : INeuralHudDetector
+    {
+        public string ProviderName => "Stub";
+        public int CropCalls { get; private set; }
+        public int SweepCalls { get; private set; }
+        public (double X, double Y) LastCropCenter { get; private set; }
+        public IReadOnlyList<NeuralHudDetection> NextCropDetections { get; set; } = [];
+        public IReadOnlyList<NeuralHudDetection> NextSweepDetections { get; set; } = [];
+
+        public IReadOnlyList<NeuralHudDetection> DetectCrop(ReadOnlySpan<int> frame, int width, int height, double centerX, double centerY)
+        {
+            CropCalls++;
+            LastCropCenter = (centerX, centerY);
+            return NextCropDetections;
+        }
+
+        public IReadOnlyList<NeuralHudDetection> DetectFullScreen(ReadOnlySpan<int> frame, int width, int height)
+        {
+            SweepCalls++;
+            return NextSweepDetections;
+        }
+
+        public void Dispose() { }
+    }
+}

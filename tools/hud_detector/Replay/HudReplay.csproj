@@ -9,5 +9,7 @@
     <Compile Include="../../../src/ScCrewmate.Core/TurretHud*.cs" Link="Core/%(Filename)%(Extension)" />
     <Compile Include="../../../src/ScCrewmate.Core/ShipTargetBox*.cs" Link="Core/%(Filename)%(Extension)" />
     <Compile Include="../../../src/ScCrewmate.Core/SelectedContactPanel.cs" Link="Core/SelectedContactPanel.cs" />
+    <Compile Include="../../../src/ScCrewmate.Core/TargetTrackFilter.cs" Link="Core/TargetTrackFilter.cs" />
+    <Compile Include="../../../src/ScCrewmate.Core/INeuralHudDetector.cs" Link="Core/INeuralHudDetector.cs" />
   </ItemGroup>
 </Project>

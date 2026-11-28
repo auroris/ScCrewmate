@@ -15,6 +15,7 @@ public readonly record struct TurretSight(TargetCue Cue, double X, double Y, Aim
     public bool MatchedPreviousBox { get; init; }
     public bool TemporalBox { get; init; }
     public bool PanelConfirmedBox { get; init; }
+    public bool NeuralDetection { get; init; }
     public double SightScale { get; init; } = 1;
     public TargetMarkerColor? MarkerColor { get; init; }
     public (int X, int Y)? TargetOffset { get; init; }
@@ -24,7 +25,10 @@ public readonly record struct TurretSight(TargetCue Cue, double X, double Y, Aim
 }
 
 /// <summary>Reads the selected-target markers and central sight of a Star Citizen turret HUD at 1080p scale.</summary>
-public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
+public sealed partial class TurretHud(
+    TargetMarkerColor? selectedColor = null,
+    INeuralHudDetector? neuralDetector = null,
+    HudDetectionMode detectionMode = HudDetectionMode.Hybrid)
 {
     public const int Size = 512;
     private const int Middle = Size / 2;
@@ -39,7 +43,11 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
     private readonly ShipTargetBox _shipBox = new();
     private readonly ShipTargetBox.CornerContinuation _cornerContinuation = new();
     private readonly GreenLockReticle _greenLock = new();
-    private readonly TargetTrackFilter _trackFilter = new();
+    private readonly TargetTrackFilter _trackFilter = new(
+        acquireConfidence: NeuralBracketAcquireConfidence,
+        continueConfidence: NeuralBracketContinueConfidence,
+        arrowAcquireConfidence: NeuralArrowAcquireConfidence,
+        arrowContinueConfidence: NeuralArrowContinueConfidence);
     private long _lastFullBoxTime;
     private readonly List<Point> _left = [], _right = [], _bottom = [];
     private readonly List<(Point Position, int Score)> _arrows = [];
@@ -181,33 +189,56 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
             SightScale = viewport.Scale,
             CapturedAt = capturedAt,
         };
-        var preferred = selectedColor ?? _lastColor ?? TargetMarkerColor.Red;
-        bool contactPanel = capturedAt.HasValue && SelectedContactPanel.Visible(frame, viewport.Width, viewport.Height);
-        var candidate = ReadMarkers(frame, viewport, pixels, c, sight, preferred, contactPanel);
-        if (!selectedColor.HasValue && (candidate is null || (_lastColor is null && !candidate.Value.NamedBox &&
-            candidate.Value.Sight.Cue != TargetCue.DirectionArrow)))
-        {
-            var other = preferred == TargetMarkerColor.Red ? TargetMarkerColor.White : TargetMarkerColor.Red;
-            var alternate = ReadMarkers(frame, viewport, pixels, c, sight, other, contactPanel);
-            if (candidate is null || alternate is { NamedBox: true }) candidate = alternate;
-        }
         var pending = _pendingMarker;
         var last = _lastMarker;
-        bool withheld = candidate is { } proposed && NeedsConfirmation(proposed, last, capturedAt, viewport.Large) &&
-            !AgreesWith(pending, proposed);
-        if (last is { Sight.Cue: TargetCue.Brackets or TargetCue.Predicted or TargetCue.LockReticle } &&
-            (candidate is null || (candidate.Value.Sight.MarkerColor == _lastColor &&
-            (candidate.Value.Sight.Cue != TargetCue.Brackets || (withheld && !candidate.Value.NamedBox)))) &&
-            RecoverBox(frame, viewport, c, sight, contactPanel) is { } recovered)
+        MarkerReading? candidate = null;
+        bool withheld = false;
+
+        if (neuralDetector is not null && detectionMode == HudDetectionMode.YoloOnly)
         {
-            candidate = recovered;
-            withheld = false;
+            candidate = ReadNeural(frame, viewport, c, sight, last, capturedAt);
+            if (candidate is null && sight.GreenRing && capturedAt.HasValue &&
+                ReadGreenLock(frame, viewport, c, sight, last, capturedAt) is { } locked)
+            {
+                candidate = locked;
+                withheld = NeedsConfirmation(locked, last, capturedAt, viewport.Large) && !AgreesWith(pending, locked);
+            }
         }
-        if ((candidate is null || withheld) && sight.GreenRing && capturedAt.HasValue &&
-            ReadGreenLock(frame, viewport, c, sight, last, capturedAt) is { } locked)
+        else
         {
-            candidate = locked;
-            withheld = NeedsConfirmation(locked, last, capturedAt, viewport.Large) && !AgreesWith(pending, locked);
+            var preferred = selectedColor ?? _lastColor ?? TargetMarkerColor.Red;
+            bool contactPanel = capturedAt.HasValue && SelectedContactPanel.Visible(frame, viewport.Width, viewport.Height);
+            candidate = ReadMarkers(frame, viewport, pixels, c, sight, preferred, contactPanel);
+            if (!selectedColor.HasValue && (candidate is null || (_lastColor is null && !candidate.Value.NamedBox &&
+                candidate.Value.Sight.Cue != TargetCue.DirectionArrow)))
+            {
+                var other = preferred == TargetMarkerColor.Red ? TargetMarkerColor.White : TargetMarkerColor.Red;
+                var alternate = ReadMarkers(frame, viewport, pixels, c, sight, other, contactPanel);
+                if (candidate is null || alternate is { NamedBox: true }) candidate = alternate;
+            }
+            withheld = candidate is { } proposed && NeedsConfirmation(proposed, last, capturedAt, viewport.Large) &&
+                !AgreesWith(pending, proposed);
+            if (last is { Sight.Cue: TargetCue.Brackets or TargetCue.Predicted or TargetCue.LockReticle } &&
+                (candidate is null || (candidate.Value.Sight.MarkerColor == _lastColor &&
+                (candidate.Value.Sight.Cue != TargetCue.Brackets || (withheld && !candidate.Value.NamedBox)))) &&
+                RecoverBox(frame, viewport, c, sight, contactPanel) is { } recovered)
+            {
+                candidate = recovered;
+                withheld = false;
+            }
+            if ((candidate is null || withheld) && sight.GreenRing && capturedAt.HasValue &&
+                ReadGreenLock(frame, viewport, c, sight, last, capturedAt) is { } locked)
+            {
+                candidate = locked;
+                withheld = NeedsConfirmation(locked, last, capturedAt, viewport.Large) && !AgreesWith(pending, locked);
+            }
+            // Hybrid fallback: when rule-based misses or withholds, invoke the native 512x512 moving-crop YOLO detector.
+            if ((candidate is null || withheld) && neuralDetector is not null && detectionMode == HudDetectionMode.Hybrid &&
+                ReadNeural(frame, viewport, c, sight, last, capturedAt) is { } neuralHit)
+            {
+                candidate = neuralHit;
+                withheld = false;
+            }
         }
         _pendingMarker = _lastMarker = null;
         if (candidate is not { } marker)
@@ -235,21 +266,23 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
             _previousBox = changingColor ? null : _lastBox;
             _lastBox = measurement;
             if (!marker.Sight.TemporalBox && marker.Sight.Cue != TargetCue.LockReticle) _lastFullBoxTime = measurement.Time;
-            if (marker.Sight.Cue != TargetCue.LockReticle && measurement.Diagonal is { } diameter && marker.Sight.MarkerColor is { } boxColor)
+            if (marker.Sight.Cue != TargetCue.LockReticle && !marker.Sight.NeuralDetection &&
+                measurement.Diagonal is { } diameter && marker.Sight.MarkerColor is { } boxColor)
             {
                 var p = viewport.ToFrame(measurement.Center);
                 _cornerContinuation.Remember(frame, viewport.Width, viewport.Height, boxColor, new(p.X, p.Y, diameter));
             }
         }
         else if (marker.Sight.Cue == TargetCue.DirectionArrow) _lastBox = _previousBox = null;
-        if (marker.Sight.Cue == TargetCue.DirectionArrow && capturedAt is { } tick && marker.Sight.MarkerColor is { } color)
+        if (marker.Sight.Cue == TargetCue.DirectionArrow && !marker.Sight.NeuralDetection &&
+            capturedAt is { } tick && marker.Sight.MarkerColor is { } color)
         {
             if (marker.MatchedArrow) _trackedArrow.Follow(marker.Position, tick);
             else _trackedArrow.Remember(pixels, marker.Position, tick, color, viewport.Large, confirmed: true);
         }
-        else _trackedArrow.Clear();
+        else if (!marker.Sight.NeuralDetection) _trackedArrow.Clear();
         if (marker.Sight.Cue != TargetCue.DirectionArrow && capturedAt.HasValue) _lastPositionTime = capturedAt.Value;
-        if (capturedAt is { } trackTime)
+        if (capturedAt is { } trackTime && !marker.Sight.NeuralDetection)
         {
             var framePos = viewport.ToFrame(marker.Position);
             ReadOnlySpan<TargetCandidate> confirmedCandidate =
@@ -259,7 +292,7 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
             ];
             _trackFilter.Update(confirmedCandidate, trackTime);
         }
-        _lastColor = marker.Sight.MarkerColor;
+        _lastColor = marker.Sight.MarkerColor ?? _lastColor;
         _lastMarker = marker;
         return marker.Sight;
     }
