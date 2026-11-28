@@ -13,6 +13,7 @@ public readonly record struct TurretSight(TargetCue Cue, double X, double Y, Aim
     public bool GreenRing => Ring == AimRing.Green;
     public bool TargetCentered { get; init; }
     public bool MatchedPreviousBox { get; init; }
+    public bool TemporalBox { get; init; }
     public bool PanelConfirmedBox { get; init; }
     public TargetMarkerColor? MarkerColor { get; init; }
     public (int X, int Y)? TargetOffset { get; init; }
@@ -35,6 +36,8 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
     private readonly int[] _centerPixels = new int[Size * Size];
     private bool _largeSight;
     private readonly ShipTargetBox _shipBox = new();
+    private readonly ShipTargetBox.CornerContinuation _cornerContinuation = new();
+    private long _lastFullBoxTime;
     private readonly List<Point> _left = [], _right = [], _bottom = [];
     private readonly List<(Point Position, int Score)> _arrows = [];
     private readonly ArrowAppearance _trackedArrow = new();
@@ -160,6 +163,15 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
         }
         var pending = _pendingMarker;
         var last = _lastMarker;
+        bool withheld = candidate is { } proposed && NeedsConfirmation(proposed, last, capturedAt, viewport.Large) &&
+            !AgreesWith(pending, proposed);
+        if (last is { Sight.Cue: TargetCue.Brackets or TargetCue.Predicted } && (candidate is null || (candidate.Value.Sight.MarkerColor == _lastColor &&
+            (candidate.Value.Sight.Cue != TargetCue.Brackets || (withheld && !candidate.Value.NamedBox)))) &&
+            RecoverBox(frame, viewport, c, sight, contactPanel) is { } recovered)
+        {
+            candidate = recovered;
+            withheld = false;
+        }
         _pendingMarker = _lastMarker = null;
         if (candidate is not { } marker)
         {
@@ -168,16 +180,7 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
             return sight;
         }
         bool changingColor = _lastColor.HasValue && marker.Sight.MarkerColor != _lastColor;
-        bool weak = (marker.Sight.Cue == TargetCue.DirectionArrow &&
-                !(_trackedArrow.Confirmed && _trackedArrow.Near(marker.Position, marker.Sight.MarkerColor, capturedAt, viewport.Large))) ||
-            (marker.Sight.Cue == TargetCue.Brackets && !marker.NamedBox && !marker.Sight.MatchedPreviousBox);
-        bool jumped = capturedAt.HasValue && marker.NamedBox && last is { Sight.Cue: TargetCue.Brackets } prior &&
-            !changingColor && Recent(prior.Sight.CapturedAt, capturedAt) && DistanceSquared(prior.Position, marker.Position) > 96 * 96;
-        // A newly appearing bearing needs a second agreeing capture. The same
-        // applies to a box that jumps away from the previously measured ship.
-        bool needsConfirmation = jumped || (weak && (changingColor ||
-            (capturedAt.HasValue && !AgreesWith(last, marker))));
-        if (needsConfirmation && !AgreesWith(pending, marker))
+        if (withheld)
         {
             // The next capture can corroborate this first complete icon by its
             // appearance as it turns. A pending bearing never steers on its own.
@@ -194,6 +197,12 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
         {
             _previousBox = changingColor ? null : _lastBox;
             _lastBox = measurement;
+            if (!marker.Sight.TemporalBox) _lastFullBoxTime = measurement.Time;
+            if (measurement.Diagonal is { } diameter && marker.Sight.MarkerColor is { } boxColor)
+            {
+                var p = viewport.ToFrame(measurement.Center);
+                _cornerContinuation.Remember(frame, viewport.Width, viewport.Height, boxColor, new(p.X, p.Y, diameter));
+            }
         }
         else if (marker.Sight.Cue == TargetCue.DirectionArrow) _lastBox = _previousBox = null;
         if (marker.Sight.Cue == TargetCue.DirectionArrow && capturedAt is { } tick && marker.Sight.MarkerColor is { } color)
@@ -217,6 +226,42 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
         if (current.Sight.PanelConfirmedBox && !prior.Sight.PanelConfirmedBox) return false;
         return Recent(prior.Sight.CapturedAt, current.Sight.CapturedAt) &&
             DistanceSquared(prior.Position, current.Position) <= 24 * 24;
+    }
+
+    private bool NeedsConfirmation(MarkerReading marker, MarkerReading? last, long? capturedAt, bool large)
+    {
+        bool changingColor = _lastColor.HasValue && marker.Sight.MarkerColor != _lastColor;
+        bool weak = (marker.Sight.Cue == TargetCue.DirectionArrow &&
+                !(_trackedArrow.Confirmed && _trackedArrow.Near(marker.Position, marker.Sight.MarkerColor, capturedAt, large))) ||
+            (marker.Sight.Cue == TargetCue.Brackets && !marker.NamedBox && !marker.Sight.MatchedPreviousBox);
+        bool jumped = capturedAt.HasValue && marker.NamedBox && last is { Sight.Cue: TargetCue.Brackets } prior &&
+            !changingColor && Recent(prior.Sight.CapturedAt, capturedAt) && DistanceSquared(prior.Position, marker.Position) > 96 * 96;
+        return jumped || (weak && (changingColor || (capturedAt.HasValue && !AgreesWith(last, marker))));
+    }
+
+    private MarkerReading? RecoverBox(ReadOnlySpan<int> frame, Viewport viewport, Point c, TurretSight sight, bool contactPanel)
+    {
+        if (sight.CapturedAt is not { } now || _lastColor is not { } color || _lastBox is not { Diagonal: { } size } prior ||
+            (!prior.NameOffset.HasValue && !contactPanel) || now <= prior.Time ||
+            Stopwatch.GetElapsedTime(_lastFullBoxTime, now).TotalMilliseconds > MaxPredictionAgeMs) return null;
+        var expected = viewport.ToFrame(prior.Center);
+        if (_previousBox is { } earlier && Recent(earlier.Time, prior.Time) &&
+            DistanceSquared(earlier.Center, prior.Center) <= 4 * RingRadius * RingRadius)
+        {
+            // Project in native pixels so the enlarged sight doesn't round the crop origin twice.
+            var before = viewport.ToFrame(earlier.Center);
+            double ratio = (now - prior.Time) / (double)(prior.Time - earlier.Time);
+            expected = new((int)Math.Round(expected.X + (expected.X - before.X) * ratio),
+                (int)Math.Round(expected.Y + (expected.Y - before.Y) * ratio));
+        }
+        var box = _cornerContinuation.Find(frame, viewport.Width, viewport.Height, color, new(expected.X, expected.Y, size));
+        if (box is null && color == TargetMarkerColor.Red && size <= 96 && _lastMarker is { Sight.TemporalBox: false })
+            box = _shipBox.FindPartialNear(frame, viewport.Width, viewport.Height, new(expected.X, expected.Y, size));
+        if (box is not { } found) return null;
+        var target = viewport.ToSight(found.X, found.Y);
+        var measurement = new BoxReading(target, found.Diagonal, prior.NameOffset, now);
+        sight = sight with { MarkerColor = color, MatchedPreviousBox = true, TemporalBox = true, PanelConfirmedBox = !prior.NameOffset.HasValue };
+        return new(FollowBrackets(target, Project(prior, measurement), c, sight), target, measurement);
     }
 
     private static bool Recent(long? earlier, long? current) => earlier is not { } a || current is not { } b ||
@@ -251,6 +296,8 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
                 : _shipBox.FindNear(expected.X, expected.Y, diagonal);
             if (ship.HasValue) sight = sight with { MatchedPreviousBox = true, PanelConfirmedBox = !previous.NameOffset.HasValue };
         }
+        if (ship is null && color == TargetMarkerColor.Red)
+            ship = _shipBox.FindPartialNamed(frame, viewport.Width, viewport.Height);
         if (ship is null && lastBox is { NameOffset: { } name } last && capturedAt is { } stamp &&
             Stopwatch.GetElapsedTime(last.Time, stamp).TotalMilliseconds <= MaxPredictionAgeMs)
         {

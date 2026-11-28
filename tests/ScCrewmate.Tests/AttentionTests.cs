@@ -61,12 +61,83 @@ public class AttentionTests
         _gunner.Attention();
         _frame = _frame with { Ring = AimRing.Green };
         _gunner.Update();
-        _frame = default;
+        _frame = new TurretSight { CapturedAt = 1 };
         _gunner.Update();
         _frame = new(TargetCue.Brackets, 0, 0, AimRing.Green);
         _gunner.Update();
         Assert.Equal(["button 1 down", "button 1 up"], _joystick.Events);
         Assert.False(_gunner.Status.Firing);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GreenHoldsThroughOneMissAndIdleReleasesImmediately(bool autoFire)
+    {
+        _gunner.SetModes(track: false, autoFire: autoFire, attention: !autoFire);
+        if (!autoFire) Assert.Equal(AttentionResult.Engaged, _gunner.Attention());
+        var green = _frame with { Ring = AimRing.Green, CapturedAt = 1 };
+        _frame = green;
+        Assert.True(_gunner.Update().Firing);
+        _frame = default;
+        var gap = _gunner.Update();
+        Assert.True(gap.Firing);
+        Assert.Equal(AimRing.Unseen, gap.Sight.Ring);
+        _frame = green with { CapturedAt = 2 };
+        Assert.True(_gunner.Update().Firing);
+        _frame = default;
+        Assert.True(_gunner.Update().Firing);
+        _frame = green with { Ring = AimRing.Idle, CapturedAt = 3 };
+        Assert.False(_gunner.Update().Firing);
+        Assert.Equal(["button 1 down", "button 1 up"], _joystick.Events);
+    }
+
+    [Fact]
+    public void TwoMissesReleaseAndAMissingCaptureCannotStartFiring()
+    {
+        _gunner.SetModes(true, false, false);
+        var green = _frame with { Ring = AimRing.Green, CapturedAt = 1 };
+        _frame = green;
+        _gunner.Update();
+        _gunner.SetModes(true, true, false);
+        _frame = default;
+        Assert.False(_gunner.Update().Firing);
+        _frame = green with { CapturedAt = 2 };
+        Assert.True(_gunner.Update().Firing);
+        _frame = default;
+        Assert.True(_gunner.Update().Firing);
+        Assert.False(_gunner.Update().Firing);
+        Assert.False(_gunner.Update().Firing);
+        Assert.Equal(["button 1 down", "button 1 up"], _joystick.Events);
+    }
+
+    [Fact]
+    public void AttentionCanReleaseAutomaticFireDuringTheMissedCapture()
+    {
+        _gunner.SetModes(false, true, true);
+        _frame = _frame with { Ring = AimRing.Green };
+        _gunner.Update();
+        _frame = default;
+        Assert.True(_gunner.Update().Firing);
+        Assert.Equal(AttentionResult.Stopped, _gunner.Attention());
+        Assert.Equal(["button 1 down", "button 1 up"], _joystick.Events);
+    }
+
+    [Fact]
+    public void LosingFocusDuringCaptureReleasesOnTheFirstMiss()
+    {
+        bool focused = true;
+        var gunner = new TurretGunner(_joystick, () =>
+        {
+            if (_frame == default) focused = false;
+            return _frame;
+        }, () => focused);
+        gunner.SetModes(false, true, false);
+        _frame = _frame with { Ring = AimRing.Green };
+        Assert.True(gunner.Update().Firing);
+        _frame = default;
+        Assert.False(gunner.Update().Firing);
+        Assert.Equal(["button 1 down", "button 1 up"], _joystick.Events);
     }
 
     [Fact]

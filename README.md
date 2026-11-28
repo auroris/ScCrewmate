@@ -168,6 +168,17 @@ the corners by their center and diagonal. When a previously observed nameplate
 remains visible and the corners are covered, the gunner can use the label's color,
 position and width to guide steering for up to 150 ms after the last measured box.
 
+When the normal reader loses a confirmed ship box, the gunner searches its projected
+position for corners in the selected marker color. Two visible corners can locate the
+ship if they fit the previous frame's box size and rotation and the two frames together
+account for all four corners. This fallback runs for up to 150 ms after the last
+regular box measurement. A recovered position appears as `temporal_box=True` in the CSV.
+
+For compact red boxes the reader also checks the visible strokes of the rotating
+corner markers. An opposing pair and a third outward-facing corner can locate the
+ship above its name and range. The reader checks for letter strokes in both lines.
+When searching from the previous position alone, this check requires all four tips.
+
 When every position cue disappears, production holds the last applied turn as long as
 the ring stays green and for 150 ms after the first frame where it fades. It then eases
 the axes to neutral over 200 ms. A loss without recent green starts the 200 ms decay
@@ -182,9 +193,11 @@ capture's resolution so the enlarged sight's one-pixel stroke stays visible as
 its radius changes from about 91 to 99 pixels. It checks the stroke against the
 background on both sides of the ring.
 Bright green on the ring indicates a firing solution, including when the
-brackets are obscured. With auto-fire enabled (`1`), joystick button 1 is held only
-while the current capture shows that green ring. Switching away from the game releases
-the button and centers the stick. `K` switches everything off.
+brackets are obscured. With auto-fire enabled (`1`), a green ring presses and holds
+joystick button 1. The button stays down through one missed capture after green.
+An idle or unreadable ring, or a second consecutive missed capture, releases it
+immediately. Switching away from the game releases the button and centers the stick.
+`K` switches everything off.
 
 The HUD regression images cover three arrow directions, close and distant targets,
 cleared targets, rolled ship boxes, and nameplates obscured by the sight or gun-count display.
@@ -202,7 +215,9 @@ to check steering on your setup.
 The vJoy agent displays its CSV path at startup. Running it from a checkout writes
 CSVs and screenshots to `captures/runs/` in that checkout. A standalone install
 writes to `%LOCALAPPDATA%\ScCrewmate\logs`. Git ignores the local `captures/`
-archive. The small HUD test fixtures live in `tests/ScCrewmate.Tests/Hud/`.
+archive. Raw recordings live in `captures/recordings/`, and the HUD tests read
+their BMPs directly from `captures/fixtures/`. Copy that folder from the local
+archive when setting up a fresh checkout for image regression tests.
 
 Each CSV row
 identifies the captured frame with UTC, milliseconds since the log started, and the gap
@@ -212,7 +227,8 @@ anywhere between that frame and the previous capture. `initial_on`, `initial_off
 `gap` mark the boundaries of observation. `bracket_event` tracks box visibility
 independently. The log also records the sight position, the measured and predicted aim
 offsets in 1080p-scale pixels (positive right and down), the applied vJoy axes (positive
-right and up), and the fire-button state. `continued_box` identifies four-corner
+right and up), and the fire-button state. A button release during a capture gap
+gets its own row with an empty frame number. `continued_box` identifies four-corner
 measurements made without a confirmed nameplate. `panel_confirmed_box` marks positions
 corroborated by the selected-contact panel. `marker_color` identifies red and white
 position readings. `steering` records tracking, holding

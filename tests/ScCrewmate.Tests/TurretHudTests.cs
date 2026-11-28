@@ -210,9 +210,9 @@ public class TurretHudTests
     }
 
     [Theory]
-    [InlineData("white-ship-green-tracer", -9, -17, true, TargetCue.Brackets)]
-    [InlineData("white-ship-idle-tracer", -3, -92, false, TargetCue.None)]
-    public void TracksTheSelectedWhiteShipUnderIncomingFire(string frame, int dx, int dy, bool green, TargetCue recoloredCue)
+    [InlineData("white-ship-green-tracer", -9, -17, true)]
+    [InlineData("white-ship-idle-tracer", -3, -92, false)]
+    public void TracksTheSelectedWhiteShipUnderIncomingFire(string frame, int dx, int dy, bool green)
     {
         var pixels = LoadCrop(frame);
         var sight = new TurretHud().Read(pixels);
@@ -240,20 +240,40 @@ public class TurretHudTests
             pixels[i] = 0;
         }
         var hostile = new TurretHud().Read(redShip);
-        // In the idle capture a red tracer crosses the recolored box and text,
-        // preventing an independent acquisition of that ship from this frame.
-        Assert.Equal(recoloredCue, hostile.Cue);
+        Assert.Equal(TargetCue.Brackets, hostile.Cue);
         Assert.Equal(green, hostile.GreenRing);
-        if (recoloredCue == TargetCue.Brackets)
-        {
-            Assert.Equal(TargetMarkerColor.Red, hostile.MarkerColor);
-            var hostilePosition = Assert.IsType<(int X, int Y)>(hostile.TargetOffset);
-            Assert.InRange(hostilePosition.X, dx - 3, dx + 3);
-            Assert.InRange(hostilePosition.Y, dy - 3, dy + 3);
-        }
+        Assert.Equal(TargetMarkerColor.Red, hostile.MarkerColor);
+        var hostilePosition = Assert.IsType<(int X, int Y)>(hostile.TargetOffset);
+        Assert.InRange(hostilePosition.X, dx - 3, dx + 3);
+        Assert.InRange(hostilePosition.Y, dy - 3, dy + 3);
         var tracers = new TurretHud().Read(pixels);
         Assert.Equal(TargetCue.None, tracers.Cue);
         Assert.Equal(green, tracers.GreenRing);
+    }
+
+    [Fact]
+    public void MeasuresThePartlyCoveredRedBoxAndDropsTheTracersThatReplaceIt()
+    {
+        const int width = 1920, height = 1080, side = 192, left = 540, top = 420;
+        var frame = LoadCrop("cleared", width, height);
+        var hud = new TurretHud(TargetMarkerColor.Red);
+        long start = Stopwatch.GetTimestamp(), step = Stopwatch.Frequency / 30;
+        TurretSight Read(string fixture, int index)
+        {
+            var patch = LoadCrop(fixture, side, side);
+            for (int y = 0; y < side; y++)
+                Array.Copy(patch, y * side, frame, (top + y) * width + left, side);
+            return hud.Read(frame, width, height, start + index * step);
+        }
+
+        Assert.Equal(TargetCue.None, Read("tracers-over-chat", 0).Cue);
+        var ship = Read("vanduul-overlapping-corners", 1);
+        Assert.Equal(TargetCue.Brackets, ship.Cue);
+        var offset = ship.TargetOffset!.Value;
+        var sight = ship.SightOffset!.Value;
+        Assert.InRange(width / 2 + sight.X + offset.X, left + 96 - 5, left + 96 + 5);
+        Assert.InRange(height / 2 + sight.Y + offset.Y, top + 86 - 5, top + 86 + 5);
+        Assert.Equal(TargetCue.None, Read("tracers-over-chat", 2).Cue);
     }
 
     [Fact]
@@ -458,7 +478,11 @@ public class TurretHudTests
         Assert.True(Read(selected, 4).MatchedPreviousBox);
         var missingCorner = (int[])selected.Clone();
         for (int y = 795; y <= 820; y++) Array.Clear(missingCorner, y * width + 608, 34);
-        Assert.NotEqual(TargetCue.Brackets, Read(missingCorner, 5).Cue);
+        var recovered = Read(missingCorner, 5);
+        Assert.True(recovered.TemporalBox);
+        Assert.Equal(TargetCue.Brackets, recovered.Cue);
+        Assert.InRange(Math.Abs(recovered.TargetOffset!.Value.X - position.X), 0, 5);
+        Assert.InRange(Math.Abs(recovered.TargetOffset.Value.Y - position.Y), 0, 5);
         Assert.NotEqual(TargetCue.Brackets, Read(missingCorner, 6).Cue);
         Assert.NotEqual(TargetCue.Brackets, Read(selected, 7).Cue);
         Assert.True(Read(selected, 8).PanelConfirmedBox);
@@ -467,6 +491,29 @@ public class TurretHudTests
         AddSelectedContactPanel(cleared, width);
         Assert.Equal(TargetCue.None, Read(cleared, 10).Cue);
         Assert.Equal(TargetCue.None, Read(cleared, 11).Cue);
+    }
+
+    [Fact]
+    public void TwoRemainingCornersCanContinueOnlyAFreshlyEstablishedBox()
+    {
+        const int width = 1920, height = 1080;
+        var full = LoadCrop("starfarer-unnamed-contact", width, height);
+        AddSelectedContactPanel(full, width);
+        var edge = (int[])full.Clone();
+        for (int y = 781; y <= 820; y++) Array.Clear(edge, y * width + 535, 115);
+        long start = Stopwatch.GetTimestamp(), step = Stopwatch.Frequency / 20;
+        var hud = new TurretHud(TargetMarkerColor.Red);
+        TurretSight Read(int[] frame, int n) => hud.Read(frame, width, height, start + n * step);
+
+        Assert.False(Read(edge, 0).HasTarget);
+        Assert.False(Read(edge, 1).HasTarget);
+        Read(full, 2);
+        Assert.Equal(TargetCue.Brackets, Read(full, 3).Cue);
+        Assert.True(Read(edge, 4).TemporalBox);
+        Assert.False(Read(edge, 5).HasTarget);
+        Read(full, 6);
+        Assert.Equal(TargetCue.Brackets, Read(full, 7).Cue);
+        Assert.False(Read(edge, 11).HasTarget);
     }
 
     [Theory]
@@ -665,11 +712,19 @@ public class TurretHudTests
         Assert.False(sight.GreenRing);
     }
 
+    private static string FixtureDirectory()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+            if (File.Exists(Path.Combine(dir.FullName, "ScCrewmate.slnx")))
+                return Path.Combine(dir.FullName, "captures", "fixtures");
+        throw new DirectoryNotFoundException("Run the HUD tests in a ScCrewmate checkout with its captures/fixtures archive.");
+    }
+
     // Restore the bottom-up rows of each uncompressed 32-bit BMP to their place in the capture.
     private static int[] LoadCrop(string name, int width = TurretHud.Size, int height = TurretHud.Size,
         int offsetX = 0, int offsetY = 0)
     {
-        using var bmp = File.OpenRead(Path.Combine(AppContext.BaseDirectory, "Hud", name + ".bmp"));
+        using var bmp = File.OpenRead(Path.Combine(FixtureDirectory(), name + ".bmp"));
         using var header = new BinaryReader(bmp);
         bmp.Position = 18;
         int cropWidth = header.ReadInt32(), cropHeight = header.ReadInt32();

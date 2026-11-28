@@ -47,7 +47,11 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         {
             bool active = _track || _autoFire || _attention;
             bool wasGreen = _sight.GreenRing;
-            _sight = active && gameFocused() ? readSight() : default;
+            bool focused = active && gameFocused();
+            _sight = focused ? readSight() : default;
+            // The previous poll must have seen green, so a second missed capture always releases.
+            bool holdThroughMiss = _firing && wasGreen && _sight.CapturedAt is null &&
+                _sight.Ring == AimRing.Unseen && focused && gameFocused();
             bool predicting = _followingBrackets && _sight.Cue == TargetCue.Predicted;
             bool hasPosition = _sight.HasTarget || predicting;
             bool steer = !_paused && (_track || _engagedByButton);
@@ -69,8 +73,9 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
                 (x, y, state) = ContinueLostTurn(time);
             }
             if (state == SteeringState.Neutral) ResetTracking();
-            if (!hasPosition && !_sight.GreenRing && state == SteeringState.Neutral) _engagedByButton = false;
-            bool fire = _sight.GreenRing && !_paused && (_autoFire || _engagedByButton);
+            bool keepTrigger = _sight.GreenRing || holdThroughMiss;
+            if (!hasPosition && !keepTrigger && state == SteeringState.Neutral) _engagedByButton = false;
+            bool fire = keepTrigger && !_paused && (_autoFire || _engagedByButton);
             Apply(x, y, fire);
             return new(_sight, _x, _y == 0 ? 0 : -_y, _firing) { Steering = state };
         }
@@ -107,7 +112,7 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         lock (_sync)
         {
             if (!_attention) return AttentionResult.Inactive;
-            if (_engagedByButton || (_autoFire && !_paused && (_sight.HasTarget || _sight.GreenRing || _lostTurn.HasValue)))
+            if (_engagedByButton || _firing || (_autoFire && !_paused && (_sight.HasTarget || _sight.GreenRing || _lostTurn.HasValue)))
             {
                 _engagedByButton = false;
                 _paused = true;

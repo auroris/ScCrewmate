@@ -1,7 +1,7 @@
 namespace ScCrewmate.Core;
 
 /// <summary>Finds the rotating four-corner ship box and nameplate in the same HUD color.</summary>
-internal sealed class ShipTargetBox
+internal sealed partial class ShipTargetBox
 {
     // Join broken strokes in a corner or a line of text without joining the four corners.
     private const int Cell = 4;
@@ -22,7 +22,7 @@ internal sealed class ShipTargetBox
     }
     private readonly record struct Diagonal(int First, int Second, int X, int Y, int Dx, int Dy, double Length, bool Faint);
 
-    public Box? Find(ReadOnlySpan<int> pixels, int width, int height, TargetMarkerColor color)
+    private bool CollectComponents(ReadOnlySpan<int> pixels, int width, int height, TargetMarkerColor color)
     {
         Nameplate = null;
         int stride = (width + Cell - 1) / Cell + 2;
@@ -47,8 +47,14 @@ internal sealed class ShipTargetBox
         {
             _labels.Clear();
             _corners.Clear();
-            return null;
+            return false;
         }
+        return true;
+    }
+
+    public Box? Find(ReadOnlySpan<int> pixels, int width, int height, TargetMarkerColor color)
+    {
+        if (!CollectComponents(pixels, width, height, color)) return null;
         JoinLabelWords();
         if (_labels.Count > 64) return null;
 
@@ -66,6 +72,8 @@ internal sealed class ShipTargetBox
                 line.Y - label.Y is >= 12 and <= 25);
             if (rangeIndex < 0) continue;
             var range = _labels[rangeIndex];
+            if (color == TargetMarkerColor.Red && !HasLetterStrokes(pixels, width, height, label) &&
+                !HasLetterStrokes(pixels, width, height, range)) continue;
             if (!TryMatchRectangle(_corners,
                 mark => Math.Abs(mark.X - label.X) <= 512 && Math.Abs(mark.Y - label.Y) <= 768 &&
                     !label.Contains(mark) && !range.Contains(mark),

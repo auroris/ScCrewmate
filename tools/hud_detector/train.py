@@ -21,22 +21,27 @@ class Sampler:
         self.rng = np.random.default_rng(seed)
         self.cache = cache
         self.groups = {(cue, state): [r for r in rows if (r["cue"], r["state"]) == (cue, state)]
-                       for cue in CUES for state in ("present", "local_negative")}
+                       for cue in CUES for state in ("present", "local_negative", "absent")}
 
     def example(self, index):
         rng = self.rng
         mode = rng.random()
         cue = CUES[index]
         local = 0.62 <= mode < 0.79
-        group = self.groups[cue, "local_negative" if local else "present"]
+        absent = bool(self.groups[cue, "absent"]) and mode >= 0.79 and rng.random() < 0.85
+        state = "local_negative" if local else "present"
+        if absent:
+            state = "absent"  # Any crop is a negative for this reviewed cue.
+        group = self.groups[cue, state]
         row = group[rng.integers(len(group))]
         features = self.cache.get(row["path"], row["frame"])
-        px, py = row["x"] / 2, row["y"] / 2
+        px, py = (0, 0) if absent else (row["x"] / 2, row["y"] / 2)
         cx, cy = px, py
         if mode >= 0.79:
             if cue == "arrow" and rng.random() < 0.7:
                 angle = rng.uniform(-math.pi, math.pi)
-                radius = rng.uniform(51, 110)
+                radius = (rng.normal(63 if row["style"] == "standard" else 101, 5) if absent
+                          else rng.uniform(51, 110))
                 cx = WIDTH / 4 + radius * math.cos(angle)
                 cy = HEIGHT / 4 + radius * math.sin(angle)
             else:
@@ -70,7 +75,7 @@ class Sampler:
         mask = np.ones_like(heat)
         if local:
             mask = (dist_sq <= 20).astype(np.float32)
-        elif 0 <= x < heat.shape[1] and 0 <= y < heat.shape[0]:
+        elif not absent and 0 <= x < heat.shape[1] and 0 <= y < heat.shape[0]:
             heat = np.exp(-dist_sq / (2 * (1.4 if cue == "arrow" else 1.8) ** 2)).astype(np.float32)
         return planes, heat, mask
 
@@ -82,14 +87,14 @@ class Sampler:
         return tensor(planes) / 255, tensor(heat), tensor(mask), torch.as_tensor(indices, device=device)
 
 
-def train(archive, steps, batch_size, seed):
+def train(archive, steps, batch_size, seed, manifest=None):
     torch.manual_seed(seed)
     torch.set_num_threads(4)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    rows = read_labels(archive)
+    rows = read_labels(archive, manifest)
     train_rows = [r for r in rows if r["split"] == "train"]
     validation = [r for r in rows if r["split"] == "validation"]
-    output = archive / "hud-detector"
+    output = manifest.parent if manifest else archive / "hud-detector"
     cache = ImageCache(archive)
     cache.prepare(train_rows + validation)
     sampler = Sampler(train_rows, cache, seed)
@@ -130,8 +135,9 @@ def train(archive, steps, batch_size, seed):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, default=Path("captures"))
+    parser.add_argument("--manifest", type=Path, help="Reviewed labels CSV; model outputs are written beside it.")
     parser.add_argument("--steps", type=int, default=1800)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--seed", type=int, default=7291)
     args = parser.parse_args()
-    train(args.archive, args.steps, args.batch_size, args.seed)
+    train(args.archive, args.steps, args.batch_size, args.seed, args.manifest)

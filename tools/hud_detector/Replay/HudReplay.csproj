@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <UseWPF>true</UseWPF>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Compile the live vision sources so the replay can inspect the sight scale and marker center. -->
+    <Compile Include="../../../src/ScCrewmate.Core/TurretHud*.cs" Link="Core/%(Filename)%(Extension)" />
+    <Compile Include="../../../src/ScCrewmate.Core/ShipTargetBox*.cs" Link="Core/%(Filename)%(Extension)" />
+    <Compile Include="../../../src/ScCrewmate.Core/SelectedContactPanel.cs" Link="Core/SelectedContactPanel.cs" />
+  </ItemGroup>
+</Project>

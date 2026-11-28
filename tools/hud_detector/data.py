@@ -12,8 +12,8 @@ WIDTH, HEIGHT = 1920, 1080
 STRIDE = 8  # Native pixels per output cell.
 
 
-def read_labels(archive):
-    with (archive / "hud-detector" / "labels.csv").open(newline="") as stream:
+def read_labels(archive, manifest=None):
+    with (manifest or archive / "hud-detector" / "labels.csv").open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     for row in rows:
         row["frame"] = int(row["frame"])

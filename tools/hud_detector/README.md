@@ -39,3 +39,68 @@ The model exports to a 183 kB ONNX file. The evaluation compares its output to P
 | `predictions.csv` | Reviewed held-out frames, predicted positions, scores, errors and outcomes |
 | `arrow-holdout-*-predictions.csv` | Arrow prediction on every frame of the held-out recording |
 | `held-out-examples.jpg` | Crops of false arrows, missed brackets and correct matches. Gold squares mark model peaks, cyan circles mark reviewed locations when a cue is present. |
+
+## Model and HUD rules on the same frames
+
+The second experiment checked all 106 existing positive bracket labels against the original screenshots. It excluded two obscured boxes and added 83 combat frames with a verified absence of the selected-color arrow to training. Each model input has two channels. One keeps the strength of the selected HUD color (red or white), and one keeps grayscale detail so the model can see the surrounding cockpit. Training preserves thin colored strokes by taking the strongest color response in each 2 × 2 pixel block.
+
+The comparison chose confidence cutoffs on 109 reviewed frames from six flight runs and one target-free exterior scene, giving each source equal weight per cue. The earlier experiment's scored PNG runs served as development data here. Two previously unused runs were reserved for the final test. The model, cutoffs and run assignments were frozen before annotating the final frames. The test replayed all 214 saved frames chronologically and scored both cues on 64 of them. The smaller white HUD supplied all 30 visible bracket boxes. The enlarged red HUD supplied 32 of the 34 visible arrows. Both runs saved pairs around tracking losses, so the counts describe difficult reacquisition frames.
+
+| Detector | Correct bearing / 34 visible | False arrow / 30 absent | Correct box center / 30 visible | False box / 34 absent |
+| --- | ---: | ---: | ---: | ---: |
+| Existing C# HUD rules | 11 | 0 | 23 | 0 |
+| Retrained model | 25 | 6 | 26 | 16 |
+| Retrained model with HUD rules | 14 | 0 | 28 | 8 |
+
+The combined detector gives measured brackets priority. It accepts a model bracket score down to 0.28 when the four corners confirm the position within 24 pixels. At 0.51 it can also accept a position from the model alone if the sight is visible and the HUD reader has no arrow. That fallback produced all five extra correct boxes, all eight false boxes and two misplaced centers on visible ships. A follow-up requiring corner confirmation at every score recovered 23 of 30 boxes with zero false or misplaced positions.
+
+New model bearings must score at least 0.58, lie on the detected sight's arrow radius, and agree across two consecutive frames. The reader resets across missing frames or a gap over 150 ms. On the 18 visible arrows with an adjacent predecessor, the combined detector found 14 and the HUD rules found 11. In a follow-up on these same runs, the **earlier model** using the sight radius produced 30 correct single-frame bearing proposals out of 34 with zero false alerts. Two-frame confirmation with the existing bracket rules yielded 16 of 34 overall and 16 of 18 when a preceding frame was available. On the separate 198-frame continuous recording, that combination found 18 of 20 reviewed bearings, compared with 16 of 20 for the retrained hybrid.
+
+From the repository root, use the local archive and the .NET 11 SDK on Windows. The first two Python commands below train and calibrate the comparison. To replay the already frozen model, build the reader and run the last two commands.
+
+```powershell
+dotnet build tools/hud_detector/Replay/HudReplay.csproj -c Release
+python tools/hud_detector/train.py --manifest captures/hud-detector/comparison/development-labels.csv
+python tools/hud_detector/compare.py validation
+python tools/hud_detector/compare.py test
+python tools/hud_detector/compare.py sequence
+```
+
+The local `captures/hud-detector/comparison/` directory holds the split in `protocol.json`, the reviewed annotations in `development-labels.csv` and `final-labels.csv`, and the frozen cutoffs and ONNX hash in `frozen.json`. Inspect `test-predictions.csv` for per-frame decisions, `blind-examples.png` for representative screenshots and `test-results.json` for results by run and by availability of a preceding frame. `previous-model-check.py` reproduces the earlier-model follow-up.
+
+### GPU preprocessing
+
+On the RTX 4080 SUPER, moving the same grayscale and selected-color calculations to the GPU and passing their output directly to ONNX Runtime reduced median time from 28.07 to 2.54 ms. A repeat measured 35.41 and 2.76 ms respectively. Each pass used 64 warmed measurements on 16 red and white screenshots. Both paths produced identical input bytes and marker coordinates. Timing starts with decoded 1920 × 1080 BGRA pixels in CPU memory and ends with the two points back on the CPU. Game capture, the C# HUD reader and rendering load are outside that measurement. The benchmark and measurements are in `captures/hud-detector/preprocessing-comparison.py` and `preprocessing-comparison.json`.
+
+## Bracket recovery across consecutive frames
+
+This retrospective experiment uses the existing HUD reader, the frozen comparison model's bracket proposal, and the original selected-color corner strokes. The replay checks the size, rotation and motion of the rectangle across adjacent frames. Three corners in the first frame can establish its shape. Two corners on one side in the next frame can locate its new center if the observed corners across the pair cover all four positions. Conflicting centers cause the tracker to withhold a position. The last variant also searches a native-resolution window projected from the last two measured HUD boxes for up to 150 ms. Every added position needs matching pixels in the current screenshot.
+
+| Reviewed captures | Visible boxes | HUD rules | Shared diagonal | Also match a side | Also search at predicted position |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Two previously scored runs, including 52 additional white-HUD frames | 82 | 46 | 47 | 48 | 48 |
+| Continuous red recording, frames 1–16 and 175–198 | 40 | 10 | 14 | 14 | 15 |
+| Previously annotated calibration frames | 48 | 12 | 13 | 14 | 14 |
+
+The 34 reviewed bracket-absent frames from the two scored runs and 14 from calibration produced zero false boxes for all variants. Every reported center on reviewed visible boxes was within 24 pixels. The final variant had 24 reviewed transitions immediately following a correct position in the two runs and 14 in the continuous recording, with zero jumps to a wrong position in either. The two scored runs contain mostly pairs saved at historical losses. The continuous recording contributed arrow labels in training and provides a timing check. These figures describe previously seen runs.
+
+White frames 52–53 supplied the example used to develop side matching. The box moved 54 pixels and the new reader found it on frame 53 after 51.081 ms. In a separate burst starting at frame 686, the first correct position arrived after 50.753 ms, compared with 100.033 ms using existing HUD rules. The two observed losses after lock in that white run both occurred on the last saved frame of a burst, so their recovery times are unknown. On the continuous red recording, the projected search maintained a correct position through frame 192, where the HUD rules lost it for 48.713 ms. Both readers took 48.172 ms to recover after frame 194.
+
+The reader replays all available frames in order, resets across capture gaps and scores only annotated positions. An initial miss starts at the first reviewed visible frame in a burst. A loss after lock starts at the first miss immediately after a reviewed correct position. Each method is timed from the same baseline event, and a blank recovery time means the reviewed footage ended before a recovery was observed.
+
+```powershell
+dotnet build tools/hud_detector/Replay/HudReplay.csproj -c Release
+python tools/hud_detector/temporal.py
+```
+
+Use the archive and Python environment from the model comparison. In `captures/hud-detector/temporal/`, `*-motion-events.csv` contains paired times, `*-motion-frames.csv` records the geometry supporting each decision and `white-corner-recovery.png` shows the moving box on frames 52–53. The separate calibration audit visually checked all 12 added boxes and their surrounding bursts, selected because the methods differed. Those examples illustrate both red and white corners and are excluded from the table's calibration counts unless they already had labels.
+
+## Full archive replay
+
+The local `captures/regression/corpus-input.jsonl` lists the saved gameplay frames used for the partial-corner comparison. It includes the run screenshots with their capture times, the two native recordings and the full-resolution diagnostic snapshots. Standalone snapshots start a fresh track. The regression input, results, images and recordings all live under the Git-ignored `captures/` directory.
+
+```powershell
+dotnet run --project tools/hud_detector/Replay/HudReplay.csproj -c Release -- captures captures/regression/corpus-input.jsonl captures/regression/current.jsonl
+```
+
+Use `captures/regression/partial-corners-reviewed.csv` for the seven visually reviewed box centers and the tracer-over-chat control. The full replay also includes frames without position annotations. The HUD unit tests use the separate `captures/fixtures/` crops.
