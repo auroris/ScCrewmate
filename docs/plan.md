@@ -7,12 +7,12 @@ work, and the order in which the features are built.
 
 | Feature | Program | Source | Approach |
 |---|---|---|---|
-| Fire while the targeting brace is green | Agent | Screen | Sample the brace colour. Hold the left mouse button while it is green and release it otherwise. |
-| Follow the target reticle | Agent | Screen | Find the target pip and steer toward it. The turret's aim-assist circle is generous, so the loop only needs to bring the pip inside the circle. The green brace confirms it. See [Turret steering](#turret-steering). |
+| Fire on a green auto-aim ring | Agent | Screen | Hold vJoy button 1 while the thin ring is bright green. |
+| Follow the selected target | Agent | Screen | Turn along the direction arrow, then steer toward the center of the target brackets. |
 | Recenter when there is no target | Agent | Screen | Hold C, the game's `Recenter Turret (Hold)` binding, until the view stops moving, detected by comparing frames, with a timeout. |
 | Repeat 5, T and Alt+T | Remote to agent | Keyboard | The remote watches for target nearest (5), target under cursor (T) and untarget (Alt+T) while the primary game has focus. The agent presses the same key. |
 | Up-arrow autorun | Remote | Keyboard | Up arrow starts holding W in the focused window. A second press releases it. |
-| Attention button | Remote to agent | Mouse, later screen | Mouse button 5 on the main PC stops a firing turret, or engages when the turret is idle and the HUD shows a target reticle. The agent assumes a target until screen reading exists. Once auto-fire and tracking are built, engaging starts them and stopping holds fire. |
+| Attention button | Remote to agent | Mouse and screen | Mouse button 5 engages the selected target or pauses the gunner. A button engagement uses the same green-ring check. |
 | Turret gate | Agent | Manual switch, later telemetry | Turret features act only while the alt sits in a turret. |
 | Position | Agent or remote | Screen | Read the coordinates from the debug overlay, or send `/showlocation` and read the clipboard. Confirm which works on the current build first. |
 | Store terminals | Remote | Screen | Recognise the item and price text on a terminal and store it in SQLite. |
@@ -21,9 +21,17 @@ work, and the order in which the features are built.
 
 The agent steers the turret through a vJoy virtual joystick: the X axis is yaw and the Y axis
 is pitch. A stick position sets a turn rate, the agent always knows the position it set, and
-centring the stick stops the turret. The tracking loop sets each axis in proportion to the
-pip's distance from the crosshair. Fire and recenter are joystick buttons. The README lists
-the full layout and the one-time binding steps.
+centring the stick stops the turret. The arrow provides a bearing. Once brackets are visible,
+the distance from their center to the moving sight sets the strength of the correction.
+The agent checks red and white marker geometry separately at both observed HUD sizes.
+It excludes the white sight and its ammunition readouts from white-arrow recognition.
+The last two measured positions give a one-frame forecast. With the nameplate hidden,
+the selected-contact panel and four matching corners on consecutive captures can
+establish the ship's position. The same four corners can continue an acquired track.
+A matching nameplate supports up to 150 ms of prediction when the box is obscured. The agent holds its applied turn
+when aligned. With no position cue, production holds through a green solution and
+150 ms afterward, then eases to neutral over 200 ms. Debug centers immediately.
+Capture timestamps and paired loss screenshots record the HUD evidence in both modes.
 
 ### Turret mouse modes
 
@@ -69,9 +77,11 @@ telemetry-backed gate replaces it when the service is reachable.
    held W. The agent can also press targeting through vJoy buttons, and Windows reads the
    vJoy device moving. Still to do: bind the vJoy controls in the game with the binding
    helper and try targeting through them.
-3. **Auto-fire.** Window capture on the agent and brace colour detection. This needs
-   screenshots of the turret HUD with the brace green and not green, at the alt's resolution.
-4. **Tracking and recenter.** Pip detection and the mouse control loop.
+3. **Auto-fire.** Implemented with window capture and a bright-green circumference check.
+   The supplied HUD screenshots exercise the firing decision.
+4. **Tracking and recenter.** A live steering-only trial followed a moving ship's direction
+   arrow until its target brackets appeared. The turret sight shifts under stick input,
+   while the direction marker stays around screen center. Turret recentering remains planned.
 5. **Screen reading.** Store terminals, then position.
 6. **Telemetry.** Replace the manual turret switch and add alerts, once 5.0 is LIVE.
 

@@ -65,6 +65,8 @@ public sealed class WindowMatcher(IEnumerable<string> patterns)
             return false;
         }
 
+        // The LIVE client appends a space to its window caption.
+        title = title.Trim();
         foreach (var pattern in _patterns)
         {
             var open = pattern.StartsWith('*');

@@ -1,0 +1,887 @@
+using System.Diagnostics;
+
+namespace ScCrewmate.Core;
+
+public enum TargetCue { None, DirectionArrow, Brackets, Predicted }
+public enum AimRing { Unseen, Idle, Green }
+public enum TargetMarkerColor { Red, White }
+
+/// <summary>Joystick corrections are relative to the moving sight. Positive Y points down on screen.</summary>
+public readonly record struct TurretSight(TargetCue Cue, double X, double Y, AimRing Ring)
+{
+    public bool HasTarget => Cue is TargetCue.DirectionArrow or TargetCue.Brackets;
+    public bool GreenRing => Ring == AimRing.Green;
+    public bool TargetCentered { get; init; }
+    public bool MatchedPreviousBox { get; init; }
+    public bool PanelConfirmedBox { get; init; }
+    public TargetMarkerColor? MarkerColor { get; init; }
+    public (int X, int Y)? TargetOffset { get; init; }
+    public (int X, int Y)? AimOffset { get; init; }
+    public (int X, int Y)? SightOffset { get; init; }
+    public long? CapturedAt { get; init; }
+}
+
+/// <summary>Reads the selected-target markers and central sight of a Star Citizen turret HUD at 1080p scale.</summary>
+public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
+{
+    public const int Size = 512;
+    private const int Middle = Size / 2;
+    private const int RingRadius = 57;
+    private const double LargeSightScale = 1.6;
+    private const int ExpandedLargeRingRadius = 98;
+    private const double ExpandedSightRadius = ExpandedLargeRingRadius / LargeSightScale;
+    private const double MaxPredictionAgeMs = 150;
+    private readonly byte[] _markerPixels = new byte[Size * Size];
+    private readonly int[] _centerPixels = new int[Size * Size];
+    private bool _largeSight;
+    private readonly ShipTargetBox _shipBox = new();
+    private readonly List<Point> _left = [], _right = [], _bottom = [];
+    private readonly List<(Point Position, int Score)> _arrows = [];
+    private readonly ArrowAppearance _trackedArrow = new();
+
+    private readonly record struct Point(int X, int Y);
+    private readonly record struct Viewport(int Width, int Height, bool Large)
+    {
+        public double Scale => Large ? LargeSightScale : 1;
+        public Point ToSight(int x, int y) => new(Middle + (int)Math.Round((x - Width / 2) / Scale),
+            Middle + (int)Math.Round((y - Height / 2) / Scale));
+        public Point ToFrame(Point point) => new(Width / 2 + (int)Math.Round((point.X - Middle) * Scale),
+            Height / 2 + (int)Math.Round((point.Y - Middle) * Scale));
+    }
+    private readonly record struct BoxReading(Point Center, double? Diagonal, (int X, int Y, int Width)? NameOffset, long Time);
+    private readonly record struct MarkerReading(TurretSight Sight, Point Position, BoxReading? Measurement = null,
+        bool NamedBox = false, bool MatchedArrow = false);
+    private BoxReading? _previousBox, _lastBox;
+    private long _lastPositionTime;
+    private TargetMarkerColor? _lastColor;
+    private MarkerReading? _pendingMarker, _lastMarker;
+    private static readonly Point[] RingSamples = MakeRingSamples(RingRadius);
+    private static readonly Point[] LargeRingSamples = MakeRingSamples(RingRadius * LargeSightScale);
+    private static readonly Point[] ExpandedLargeRingSamples = MakeRingSamples(ExpandedLargeRingRadius);
+    private static readonly Point[] ExpandedSightSamples = MakeRingSamples(ExpandedSightRadius);
+    private static Point[] MakeRingSamples(double radius) => Enumerable.Range(0, 32)
+        .Where(i => i % 8 != 0) // The four crosshair bars cover the circumference here.
+        .Select(i => new Point((int)Math.Round(radius * Math.Cos(i * Math.Tau / 32)),
+                               (int)Math.Round(radius * Math.Sin(i * Math.Tau / 32))))
+        .ToArray();
+    private static readonly Point[][] RolledBars = Enumerable.Range(0, 45).Select(angle =>
+        (from quarter in Enumerable.Range(0, 4)
+         let radians = (angle * 2 + quarter * 90) * Math.PI / 180
+         from radius in new[] { 45, 52, 59 }
+         select new Point((int)Math.Round(radius * Math.Cos(radians)), (int)Math.Round(radius * Math.Sin(radians)))).ToArray()
+    ).ToArray();
+
+    public TurretSight Read(ReadOnlySpan<int> pixels) => Read(pixels, Size, Size);
+
+    public TurretSight Read(ReadOnlySpan<int> frame, int width, int height, long? capturedAt = null)
+    {
+        if (width < Size || height < Size || frame.Length != (long)width * height)
+            throw new ArgumentException("The HUD frame must contain the complete central sight.", nameof(frame));
+        var sight = ReadAtScale(frame, width, height, capturedAt, _largeSight);
+        if (sight.Ring != AimRing.Unseen) return sight;
+        sight = ReadAtScale(frame, width, height, capturedAt, !_largeSight);
+        if (sight.Ring != AimRing.Unseen) _largeSight = !_largeSight;
+        return sight;
+    }
+
+    private TurretSight ReadAtScale(ReadOnlySpan<int> frame, int width, int height, long? capturedAt, bool large)
+    {
+        // The Starfarer's 91 px ring, bars and direction pointer are 8/5 the size
+        // of the 57 px sight. Only the central sight needs resampling. The ship
+        // name, range text and four corners remain in the original capture.
+        int w = large ? width * 5 / 8 : width, h = large ? height * 5 / 8 : height;
+        if (w < Size || h < Size) return default;
+        int left = (w - Size) / 2, top = (h - Size) / 2;
+        ReadOnlySpan<int> pixels = frame;
+        if (large)
+        {
+            for (int y = 0; y < Size; y++)
+            {
+                int row = ((top + y) * 8 + 4) / 5 * width;
+                for (int x = 0; x < Size; x++)
+                    _centerPixels[y * Size + x] = frame[row + ((left + x) * 8 + 4) / 5];
+            }
+            pixels = _centerPixels;
+        }
+        else if (width != Size || height != Size)
+        {
+            for (int y = 0; y < Size; y++)
+                frame.Slice((top + y) * width + left, Size).CopyTo(_centerPixels.AsSpan(y * Size, Size));
+            pixels = _centerPixels;
+        }
+        var sight = ReadNormalized(frame, new(width, height, large), pixels, capturedAt);
+        if (!large) return sight;
+        // CSV positions stay in the original 1080p screenshot's pixel coordinates.
+        return sight with { SightOffset = ToCapturePixels(sight.SightOffset),
+            TargetOffset = ToCapturePixels(sight.TargetOffset), AimOffset = ToCapturePixels(sight.AimOffset) };
+    }
+
+    private static (int X, int Y)? ToCapturePixels((int X, int Y)? point) => point is { } p
+        ? ((int)Math.Round(p.X * LargeSightScale), (int)Math.Round(p.Y * LargeSightScale)) : null;
+
+    private TurretSight ReadNormalized(ReadOnlySpan<int> frame, Viewport viewport, ReadOnlySpan<int> pixels, long? capturedAt)
+    {
+        // Under joystick input the sight swings with the turret, well beyond its idle
+        // position and its inner arcs can expand from 50 to 53 pixels. The direction
+        // arrow continues to orbit the center of the viewport.
+        const int travel = Middle - 70;
+        int arcRadius = viewport.Large ? 47 : 50;
+        var center = FindSight(pixels, 28) ?? FindArcSight(pixels, 28, arcRadius)
+            ?? FindSight(pixels, travel)
+            ?? (viewport.Large ? FindSight(pixels, travel, expandedRing: true) : null)
+            ?? FindArcSight(pixels, travel, arcRadius)
+            ?? (arcRadius == 50 ? null : FindArcSight(pixels, travel))
+            ?? FindArcSight(pixels, travel, 53) ?? FindRolledRedSight(pixels, travel);
+        if (center is not { } c)
+        {
+            _lastBox = _previousBox = null;
+            _pendingMarker = _lastMarker = null;
+            if (!_trackedArrow.Confirmed) _trackedArrow.Clear();
+            return default;
+        }
+        if (_lastBox.HasValue && (capturedAt is not { } now || now <= _lastPositionTime ||
+            Stopwatch.GetElapsedTime(_lastPositionTime, now).TotalMilliseconds > MaxPredictionAgeMs))
+            _lastBox = _previousBox = null;
+        var sight = new TurretSight
+        {
+            Ring = IsRingGreen(frame, viewport, c) ? AimRing.Green : AimRing.Idle,
+            SightOffset = (c.X - Middle, c.Y - Middle),
+            CapturedAt = capturedAt,
+        };
+        var preferred = selectedColor ?? _lastColor ?? TargetMarkerColor.Red;
+        bool contactPanel = capturedAt.HasValue && SelectedContactPanel.Visible(frame, viewport.Width, viewport.Height);
+        var candidate = ReadMarkers(frame, viewport, pixels, c, sight, preferred, contactPanel);
+        if (!selectedColor.HasValue && (candidate is null || (_lastColor is null && !candidate.Value.NamedBox &&
+            candidate.Value.Sight.Cue != TargetCue.DirectionArrow)))
+        {
+            var other = preferred == TargetMarkerColor.Red ? TargetMarkerColor.White : TargetMarkerColor.Red;
+            var alternate = ReadMarkers(frame, viewport, pixels, c, sight, other, contactPanel);
+            if (candidate is null || alternate is { NamedBox: true }) candidate = alternate;
+        }
+        var pending = _pendingMarker;
+        var last = _lastMarker;
+        _pendingMarker = _lastMarker = null;
+        if (candidate is not { } marker)
+        {
+            _lastBox = _previousBox = null;
+            if (!_trackedArrow.Confirmed) _trackedArrow.Clear();
+            return sight;
+        }
+        bool changingColor = _lastColor.HasValue && marker.Sight.MarkerColor != _lastColor;
+        bool weak = (marker.Sight.Cue == TargetCue.DirectionArrow &&
+                !(_trackedArrow.Confirmed && _trackedArrow.Near(marker.Position, marker.Sight.MarkerColor, capturedAt, viewport.Large))) ||
+            (marker.Sight.Cue == TargetCue.Brackets && !marker.NamedBox && !marker.Sight.MatchedPreviousBox);
+        bool jumped = capturedAt.HasValue && marker.NamedBox && last is { Sight.Cue: TargetCue.Brackets } prior &&
+            !changingColor && Recent(prior.Sight.CapturedAt, capturedAt) && DistanceSquared(prior.Position, marker.Position) > 96 * 96;
+        // A newly appearing bearing needs a second agreeing capture. The same
+        // applies to a box that jumps away from the previously measured ship.
+        bool needsConfirmation = jumped || (weak && (changingColor ||
+            (capturedAt.HasValue && !AgreesWith(last, marker))));
+        if (needsConfirmation && !AgreesWith(pending, marker))
+        {
+            // The next capture can corroborate this first complete icon by its
+            // appearance as it turns. A pending bearing never steers on its own.
+            if (marker.Sight.Cue == TargetCue.DirectionArrow && !marker.MatchedArrow && capturedAt is { } stamp &&
+                marker.Sight.MarkerColor is { } pendingColor &&
+                !(_trackedArrow.Confirmed && _trackedArrow.Current(pendingColor, stamp, viewport.Large)))
+                _trackedArrow.Remember(pixels, marker.Position, stamp, pendingColor, viewport.Large, confirmed: false);
+            _pendingMarker = marker;
+            _lastMarker = last;
+            _lastBox = _previousBox = null;
+            return sight;
+        }
+        if (marker.Measurement is { } measurement)
+        {
+            _previousBox = changingColor ? null : _lastBox;
+            _lastBox = measurement;
+        }
+        else if (marker.Sight.Cue == TargetCue.DirectionArrow) _lastBox = _previousBox = null;
+        if (marker.Sight.Cue == TargetCue.DirectionArrow && capturedAt is { } tick && marker.Sight.MarkerColor is { } color)
+        {
+            if (marker.MatchedArrow) _trackedArrow.Follow(marker.Position, tick);
+            else _trackedArrow.Remember(pixels, marker.Position, tick, color, viewport.Large, confirmed: true);
+        }
+        else _trackedArrow.Clear();
+        if (marker.Sight.Cue != TargetCue.DirectionArrow && capturedAt.HasValue) _lastPositionTime = capturedAt.Value;
+        _lastColor = marker.Sight.MarkerColor;
+        _lastMarker = marker;
+        return marker.Sight;
+    }
+
+    private static bool AgreesWith(MarkerReading? previous, MarkerReading current)
+    {
+        if (previous is not { } prior || prior.Sight.MarkerColor != current.Sight.MarkerColor ||
+            prior.Sight.Cue != current.Sight.Cue) return false;
+        if (prior.Measurement?.Diagonal is { } before && current.Measurement?.Diagonal is { } after &&
+            Math.Abs(after - before) > before * 0.25) return false;
+        if (current.Sight.PanelConfirmedBox && !prior.Sight.PanelConfirmedBox) return false;
+        return Recent(prior.Sight.CapturedAt, current.Sight.CapturedAt) &&
+            DistanceSquared(prior.Position, current.Position) <= 24 * 24;
+    }
+
+    private static bool Recent(long? earlier, long? current) => earlier is not { } a || current is not { } b ||
+        (b > a && Stopwatch.GetElapsedTime(a, b).TotalMilliseconds <= MaxPredictionAgeMs);
+
+    private static int DistanceSquared(Point a, Point b) => (a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y);
+
+    private MarkerReading? ReadMarkers(ReadOnlySpan<int> frame, Viewport viewport, ReadOnlySpan<int> pixels,
+        Point c, TurretSight sight, TargetMarkerColor color, bool contactPanel)
+    {
+        var capturedAt = sight.CapturedAt;
+        sight = sight with { MarkerColor = color };
+        var lastBox = color == _lastColor ? _lastBox : null;
+        int ink = 0;
+        for (var i = 0; i < pixels.Length; i++)
+        {
+            byte value = IsTargetPixel(pixels[i], color) ? (byte)1 : (byte)0;
+            _markerPixels[i] = value;
+            ink += value;
+        }
+        bool warmScene = color == TargetMarkerColor.Red && ink > pixels.Length / 16;
+        var ship = _shipBox.Find(frame, viewport.Width, viewport.Height, color);
+        bool checkedUnnamed = false;
+        // Prefer the four corners near the last measured ship when its label disappears.
+        if (ship is null && lastBox is { Diagonal: { } diagonal } previous && capturedAt is { } tick &&
+            (previous.NameOffset.HasValue || contactPanel))
+        {
+            var expected = viewport.ToFrame(Project(_previousBox, previous, Stopwatch.GetElapsedTime(previous.Time, tick).TotalMilliseconds));
+            checkedUnnamed = !previous.NameOffset.HasValue;
+            ship = checkedUnnamed
+                ? _shipBox.FindUnnamed(frame, viewport.Width, viewport.Height, color, (expected.X, expected.Y, diagonal))
+                : _shipBox.FindNear(expected.X, expected.Y, diagonal);
+            if (ship.HasValue) sight = sight with { MatchedPreviousBox = true, PanelConfirmedBox = !previous.NameOffset.HasValue };
+        }
+        if (ship is null && lastBox is { NameOffset: { } name } last && capturedAt is { } stamp &&
+            Stopwatch.GetElapsedTime(last.Time, stamp).TotalMilliseconds <= MaxPredictionAgeMs)
+        {
+            double age = Stopwatch.GetElapsedTime(last.Time, stamp).TotalMilliseconds;
+            var expected = viewport.ToFrame(Project(_previousBox, last, age));
+            var plate = _shipBox.MatchNameplate(expected.X + name.X, expected.Y + name.Y, name.Width);
+            if (plate is { } match)
+            {
+                // A matching nameplate belongs to the already tracked box.
+                var next = Project(_previousBox, last);
+                var fromName = viewport.ToSight(match.X - name.X, match.Y - name.Y);
+                var aim = new Point(fromName.X + next.X - last.Center.X, fromName.Y + next.Y - last.Center.Y);
+                return new(FollowBrackets(null, aim, c, sight), aim);
+            }
+        }
+        if (ship is null && contactPanel && !checkedUnnamed)
+        {
+            ship = _shipBox.FindUnnamed(frame, viewport.Width, viewport.Height, color);
+            if (ship.HasValue) sight = sight with { PanelConfirmedBox = true };
+        }
+        Point? measured = ship is { } box ? viewport.ToSight(box.X, box.Y) : warmScene ? null : FindBrackets(c);
+        if (measured is { } target)
+        {
+            var aim = target;
+            BoxReading? measurement = null;
+            if (capturedAt is { } time)
+            {
+                (int X, int Y, int Width)? nameOffset = null;
+                if (ship is { } measuredBox)
+                    nameOffset = _shipBox.Nameplate is { } plate
+                        ? (plate.X - measuredBox.X, plate.Y - measuredBox.Y, plate.Width)
+                        : sight.MatchedPreviousBox ? lastBox?.NameOffset : null;
+                var current = new BoxReading(target, ship?.Diagonal, nameOffset, time);
+                aim = Project(lastBox, current);
+                measurement = current;
+            }
+            return new(FollowBrackets(target, aim, c, sight), target, measurement, ship.HasValue && _shipBox.Nameplate.HasValue);
+        }
+
+        // A green firing ring places the ship at the sight. A mark at the
+        // arrow radius in this frame cannot give a bearing to an off-screen ship.
+        if (sight.GreenRing) return null;
+        if (color == TargetMarkerColor.White) AddWhiteArrowEdges(pixels);
+        if (warmScene) SeparateRedArrowFromScenery(pixels);
+        var previousMarker = _lastMarker ?? _pendingMarker;
+        Point? bearing = previousMarker is { Sight.Cue: TargetCue.DirectionArrow } known &&
+            known.Sight.MarkerColor == color && Recent(known.Sight.CapturedAt, capturedAt) ? known.Position : null;
+        var arrow = FindArrow(c, pixels, color, warmScene, bearing);
+        if (_trackedArrow.Current(color, capturedAt, viewport.Large) &&
+            (arrow is null || !_trackedArrow.Near(arrow.Value, color, capturedAt, viewport.Large)) &&
+            _trackedArrow.Match(pixels) is { } matched)
+            return FollowArrow(matched, sight) with { MatchedArrow = true };
+        if (arrow is null && color == TargetMarkerColor.Red && contactPanel && _arrows.Count == 0)
+            arrow = _trackedArrow.FindCompactRed(pixels);
+        if (arrow is { } found) return FollowArrow(found, sight);
+        return null;
+    }
+
+    private static MarkerReading FollowArrow(Point arrow, TurretSight sight)
+    {
+        int dx = arrow.X - Middle, dy = arrow.Y - Middle;
+        var distance = Math.Sqrt(dx * dx + dy * dy);
+        return new(sight with { Cue = TargetCue.DirectionArrow, X = dx / distance * 0.8, Y = dy / distance * 0.8 }, arrow);
+    }
+
+    private static Point Project(BoxReading? previous, BoxReading current, double? milliseconds = null)
+    {
+        if (previous is not { } prior) return current.Center;
+        double dt = Stopwatch.GetElapsedTime(prior.Time, current.Time).TotalMilliseconds;
+        int dx = current.Center.X - prior.Center.X, dy = current.Center.Y - prior.Center.Y;
+        double step = Math.Sqrt((double)dx * dx + (double)dy * dy);
+        // A sudden jump to another marker gives no reliable ship velocity.
+        if (dt <= 0 || dt > MaxPredictionAgeMs || step > RingRadius * 2 || step == 0) return current.Center;
+        double horizon = milliseconds ?? Math.Min(50, dt);
+        double scale = Math.Min(horizon / dt, RingRadius / step);
+        return new(current.Center.X + (int)Math.Round(dx * scale), current.Center.Y + (int)Math.Round(dy * scale));
+    }
+
+    private static TurretSight FollowBrackets(Point? target, Point aim, Point sight, TurretSight reading)
+    {
+        const double deadZone = RingRadius / 5.0;
+        // In the live HUD, 80% stick displaced the sight by about 170 pixels at 1080p.
+        // Keep that turn rate when aligned with a moving ship. At rest the sight sits
+        // near screen center and small HUD movements should leave the stick neutral.
+        const double fullStickTravel = 212.0;
+        double x = sight.X - Middle, y = sight.Y - Middle;
+        if (x * x + y * y <= deadZone * deadZone) x = y = 0;
+        x /= fullStickTravel;
+        y /= fullStickTravel;
+
+        int dx = aim.X - sight.X, dy = aim.Y - sight.Y;
+        var distance = Math.Sqrt((double)dx * dx + (double)dy * dy);
+        if (distance > deadZone)
+        {
+            double gain = (distance - deadZone) / (distance * 6 * RingRadius);
+            x += dx * gain;
+            y += dy * gain;
+        }
+        double scale = Math.Max(1, Math.Sqrt(x * x + y * y) / 0.8);
+        return reading with
+        {
+            Cue = target.HasValue ? TargetCue.Brackets : TargetCue.Predicted,
+            X = x / scale, Y = y / scale, AimOffset = (dx, dy),
+            TargetOffset = target is { } measured ? (measured.X - sight.X, measured.Y - sight.Y) : null,
+            TargetCentered = distance <= deadZone,
+        };
+    }
+
+    internal static bool IsTargetPixel(int pixel, TargetMarkerColor color, int whiteMinimum = 180)
+    {
+        var (r, g, b) = Channels(pixel);
+        if (color == TargetMarkerColor.Red) return r > 58 && r > g + 30 && r > b + 25;
+        int min = Math.Min(r, Math.Min(g, b));
+        return min >= whiteMinimum && Math.Max(r, Math.Max(g, b)) - min <= 40;
+    }
+
+    // In the alternate sight, the two bright arcs are just inside the auto-aim ring.
+    private static Point? FindArcSight(ReadOnlySpan<int> pixels, int travel, int radius = 50)
+    {
+        Point? best = null;
+        int bestScore = 0;
+        for (int y = Middle - travel; y <= Middle + travel; y++)
+        for (int x = Middle - travel; x <= Middle + travel; x++)
+        {
+            int i = y * Size + x;
+            if (Contrast(pixels, i - radius, 1) < 40 || Contrast(pixels, i + radius, 1) < 40) continue;
+            int hits = 0, score = 0;
+            for (int dy = -24; dy <= 24; dy += 8)
+            {
+                int dx = (int)Math.Round(Math.Sqrt(radius * radius - dy * dy));
+                for (int side = -1; side <= 1; side += 2)
+                {
+                    int arc = i + dy * Size + side * dx;
+                    int contrast = Math.Max(Contrast(pixels, arc, 1),
+                        Math.Max(Contrast(pixels, arc - 1, 1), Contrast(pixels, arc + 1, 1)));
+                    if (contrast >= 40) { hits++; score += contrast; }
+                }
+            }
+            if (hits >= 12 && score > bestScore && HasRing(pixels, x, y))
+            {
+                best = new(x, y);
+                bestScore = score;
+            }
+        }
+        return best;
+    }
+
+    private static Point? FindSight(ReadOnlySpan<int> pixels, int travel, bool expandedRing = false)
+    {
+        // Each cardinal bar is about 26 x 5 pixels. Find their shared center by contrast,
+        // regardless of the manufacturer's idle HUD color or the scene behind it.
+        var best = 0;
+        Point? center = null;
+        for (int y = Middle - travel; y <= Middle + travel; y++)
+        for (int x = Middle - travel; x <= Middle + travel; x++)
+        {
+            var i = y * Size + x;
+            var top = BarContrast(pixels, i - 52 * Size, 1);
+            if (top < 45) continue;
+            var bottom = BarContrast(pixels, i + 52 * Size, 1);
+            var left = BarContrast(pixels, i - 52, Size);
+            var right = BarContrast(pixels, i + 52, Size);
+            if (Math.Min(bottom, Math.Min(left, right)) < 45) continue;
+            var score = top + bottom + left + right;
+            if (score > best && HasRing(pixels, x, y, expandedRing))
+            {
+                best = score;
+                center = new(x, y);
+            }
+        }
+        return center;
+    }
+
+    private static Point? FindRolledRedSight(ReadOnlySpan<int> pixels, int travel)
+    {
+        // This Starfarer sight has a small bright center dot and four red bars
+        // that rotate together. The outer solution ring stays a separate shape.
+        for (int y = Middle - travel; y <= Middle + travel; y++)
+        for (int x = Middle - travel; x <= Middle + travel; x++)
+        {
+            int i = y * Size + x;
+            var (r, g, _) = Channels(pixels[i]);
+            if (r < 140 || r < g + 30) continue;
+            int background = Math.Max(Math.Max(pixels[i - 3] >> 16 & 255, pixels[i + 3] >> 16 & 255),
+                Math.Max(pixels[i - 3 * Size] >> 16 & 255, pixels[i + 3 * Size] >> 16 & 255));
+            if (r < background + 50) continue;
+            foreach (var angle in RolledBars)
+            {
+                int hits = 0;
+                for (int arm = 0; arm < 4; arm++)
+                {
+                    int onArm = 0;
+                    for (int n = arm * 3; n < arm * 3 + 3; n++)
+                    {
+                        int pixel = pixels[i + angle[n].Y * Size + angle[n].X];
+                        var (red, green, blue) = Channels(pixel);
+                        if (red >= 165 && red >= 2 * green + 40 && red >= 2 * blue + 30) onArm++;
+                    }
+                    if (onArm < 2) break;
+                    hits += onArm;
+                    if (arm == 3 && hits >= 10 && HasRing(pixels, x, y)) return new(x, y);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int BarContrast(ReadOnlySpan<int> p, int i, int across)
+    {
+        var along = across == 1 ? Size : 1;
+        return Math.Min(Contrast(p, i, across),
+            Math.Min(Contrast(p, i - 7 * along, across), Contrast(p, i + 7 * along, across)));
+    }
+
+    private static int Contrast(ReadOnlySpan<int> p, int i, int across)
+    {
+        var (r, g, b) = Channels(p[i]);
+        var (r1, g1, b1) = Channels(p[i - 6 * across]);
+        var (r2, g2, b2) = Channels(p[i + 6 * across]);
+        return Math.Max(r - Math.Max(r1, r2), Math.Max(g - Math.Max(g1, g2), b - Math.Max(b1, b2)));
+    }
+
+    private static int RadialComponent(int offset, double radius) =>
+        Math.Abs(offset) > radius / 2 ? Math.Sign(offset) : 0;
+
+    // In a wide search, menu artwork or text can resemble four short bars. Confirm that
+    // a thin circumference joins them, including when its idle color blends into scenery.
+    private static bool HasRing(ReadOnlySpan<int> pixels, int x, int y, bool expanded = false)
+    {
+        var samples = expanded ? ExpandedSightSamples : RingSamples;
+        double radius = expanded ? ExpandedSightRadius : RingRadius;
+        int hits = 0;
+        foreach (var sample in samples)
+        {
+            int i = (y + sample.Y) * Size + x + sample.X;
+            int step = RadialComponent(sample.X, radius) + RadialComponent(sample.Y, radius) * Size;
+            var (r1, g1, b1) = Channels(pixels[i - 7 * step]);
+            var (r2, g2, b2) = Channels(pixels[i + 7 * step]);
+            for (int d = -4; d <= 4; d++)
+            {
+                var (r, g, b) = Channels(pixels[i + d * step]);
+                if (r >= Math.Max(r1, r2) + 18 || g >= Math.Max(g1, g2) + 18 || b >= Math.Max(b1, b2) + 18)
+                {
+                    hits++;
+                    break;
+                }
+            }
+        }
+        return hits >= samples.Length / 2;
+    }
+
+    private static bool IsRingGreen(ReadOnlySpan<int> frame, Viewport viewport, Point sight)
+    {
+        // Downsampling the Starfarer sight can drop its one-pixel green stroke.
+        // Check the circumference in the capture, around the moving sight center.
+        var center = viewport.ToFrame(sight);
+        var samples = viewport.Large ? LargeRingSamples : RingSamples;
+        if (HasGreenRing(frame, viewport, center, RingRadius * viewport.Scale, samples)) return true;
+        // The photographed Starfarer ring can expand from 91 to about 99 pixels.
+        // Each radius must independently cover three quarters of the circumference.
+        return viewport.Large && HasGreenRing(frame, viewport, center, ExpandedLargeRingRadius, ExpandedLargeRingSamples);
+    }
+
+    private static bool HasGreenRing(ReadOnlySpan<int> frame, Viewport viewport, Point center, double radius, Point[] samples)
+    {
+        int reach = (int)Math.Round(4 * viewport.Scale), backgroundGap = (int)Math.Round(7 * viewport.Scale);
+        int side = viewport.Large ? 1 : 0, hits = 0;
+        foreach (var sample in samples)
+        {
+            int sx = RadialComponent(sample.X, radius), sy = RadialComponent(sample.Y, radius);
+            int radial = sy * viewport.Width + sx, tangent = sx * viewport.Width - sy;
+            int i = (center.Y + sample.Y) * viewport.Width + center.X + sample.X;
+            for (int offset = -side; offset <= side; offset++)
+            {
+                if (HasGreenStroke(frame, i + offset * tangent, radial, reach, backgroundGap, viewport.Large))
+                {
+                    hits++;
+                    break;
+                }
+            }
+        }
+        return hits >= samples.Length * 3 / 4;
+    }
+
+    private static bool HasGreenStroke(ReadOnlySpan<int> frame, int i, int step, int reach, int backgroundGap, bool large)
+    {
+        int inside = frame[i - backgroundGap * step], outside = frame[i + backgroundGap * step];
+        int minimumExcess = Math.Max(50, Math.Max(GreenExcess(inside), GreenExcess(outside)) + 30);
+        int backgroundGreen = Math.Max(inside >> 8 & 255, outside >> 8 & 255);
+        for (int offset = -reach; offset <= reach; offset++)
+        {
+            int pixel = frame[i + offset * step];
+            int green = pixel >> 8 & 255, excess = GreenExcess(pixel);
+            if (excess < minimumExcess) continue;
+            // Against dark space the Starfarer's bright green stroke can peak in
+            // the 170s. Require stronger saturation and contrast on both sides.
+            if (green >= 185 || (large && green >= 165 && excess >= 70 && green >= backgroundGreen + 100))
+                return true;
+        }
+        return false;
+    }
+
+    private static (int R, int G, int B) Channels(int pixel) =>
+        ((pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255);
+
+    private static int GreenExcess(int pixel)
+    {
+        var (r, g, b) = Channels(pixel);
+        return g - Math.Max(r, b);
+    }
+
+    private Point? FindBrackets(Point center)
+    {
+        _left.Clear();
+        _right.Clear();
+        _bottom.Clear();
+        for (int y = 10; y < Size - 10; y++)
+        for (int x = 10; x < Size - 10; x++)
+        {
+            var i = y * Size + x;
+            if (_markerPixels[i] == 0) continue;
+            bool left = IsChevron(i, 1, Size), right = IsChevron(i, -1, Size), bottom = IsChevron(i, -Size, 1);
+            if (!(left || right || bottom) || !IsCompactStroke(i)) continue;
+            if (left) _left.Add(new(x, y));
+            if (right) _right.Add(new(x, y));
+            if (bottom) _bottom.Add(new(x, y));
+            // A frame full of text or bright scenery is ambiguous. Keep the frame loop responsive.
+            if (_left.Count > 128 || _right.Count > 128 || _bottom.Count > 128) return null;
+        }
+
+        // The name and range can overlap the top bracket. The opposed side chevrons and
+        // the bottom chevron still identify the selected ship, including when it is tilted.
+        Point? best = null;
+        var bestError = double.MaxValue;
+        foreach (var l in _left)
+        foreach (var r in _right)
+        {
+            var width = r.X - l.X;
+            if (width < 24 || Math.Abs(r.Y - l.Y) > width * 0.55) continue;
+            var mid = new Point((r.X + l.X) / 2, (r.Y + l.Y) / 2);
+            foreach (var b in _bottom)
+            {
+                var vertical = b.Y - mid.Y;
+                if (vertical < width * 0.28 || vertical > width * 0.72) continue;
+                var error = (Math.Abs(b.X - mid.X) + Math.Abs(vertical - width / 2.0)) / width;
+                if (error > 0.32) continue;
+                // Prefer the marker nearest the sight when several chevron pixels fit.
+                var score = error + (Math.Abs(mid.X - center.X) + Math.Abs(mid.Y - center.Y)) * 0.0001;
+                if (score < bestError)
+                {
+                    bestError = score;
+                    best = mid;
+                }
+            }
+        }
+        return best;
+    }
+
+    // Match the two arms of an outlined chevron from its tip towards its open end.
+    // The empty spaces distinguish it from the text above the target.
+    private bool IsChevron(int i, int inward, int across)
+    {
+        if (_markerPixels[i - 3 * inward] != 0 || _markerPixels[i + 8 * inward] != 0) return false;
+        for (var side = -1; side <= 1; side += 2)
+        {
+            var diagonal = inward + side * across;
+            if (!NearMarker(i + 3 * diagonal) || !NearMarker(i + 6 * diagonal)) return false;
+        }
+        return true;
+    }
+
+    private bool NearMarker(int i) => _markerPixels[i] != 0 || _markerPixels[i - 1] != 0 || _markerPixels[i + 1] != 0
+        || _markerPixels[i - Size] != 0 || _markerPixels[i + Size] != 0;
+
+    // HUD strokes occupy a small patch. A tracer can cross every sample of a
+    // pointer or chevron but its stroke extends well beyond the icon. Bridge one
+    // missing pixel because anti-aliased tracer lines can appear dashed.
+    private bool IsCompactStroke(int seed)
+    {
+        const byte visited = 4;
+        Span<int> cells = stackalloc int[256];
+        int count = 1, minX = seed % Size, maxX = minX, minY = seed / Size, maxY = minY;
+        cells[0] = seed;
+        _markerPixels[seed] |= visited;
+        bool fits = true;
+        for (int head = 0; head < count && fits; head++)
+        {
+            int x = cells[head] % Size, y = cells[head] / Size;
+            for (int yy = Math.Max(0, y - 2); yy <= Math.Min(Size - 1, y + 2) && fits; yy++)
+            for (int xx = Math.Max(0, x - 2); xx <= Math.Min(Size - 1, x + 2); xx++)
+            {
+                int at = yy * Size + xx;
+                if (_markerPixels[at] is not (1 or 2)) continue;
+                minX = Math.Min(minX, xx); maxX = Math.Max(maxX, xx);
+                minY = Math.Min(minY, yy); maxY = Math.Max(maxY, yy);
+                if (maxX - minX > 42 || maxY - minY > 42 || count == cells.Length)
+                {
+                    fits = false;
+                    break;
+                }
+                _markerPixels[at] |= visited;
+                cells[count++] = at;
+            }
+        }
+        for (int n = 0; n < count; n++) _markerPixels[cells[n]] ^= visited;
+        return fits;
+    }
+
+    private void AddWhiteArrowEdges(ReadOnlySpan<int> pixels)
+    {
+        // The white box and pointer have gray strokes that stand out from their
+        // surroundings. Both shapes must also contain bright white cores.
+        for (int y = Middle - 156; y <= Middle + 156; y++)
+        for (int x = Middle - 156; x <= Middle + 156; x++)
+        {
+            int dx = x - Middle, dy = y - Middle, i = y * Size + x;
+            int radial = dx * dx + dy * dy;
+            if (radial < 85 * 85 || radial > 156 * 156 || _markerPixels[i] != 0) continue;
+            var (r, g, b) = Channels(pixels[i]);
+            int value = Math.Min(r, Math.Min(g, b));
+            if (value < 78 || Math.Max(r, Math.Max(g, b)) - value > 55) continue;
+            int background = Math.Min(
+                Math.Max(MinChannel(pixels[i - 4]), MinChannel(pixels[i + 4])),
+                Math.Max(MinChannel(pixels[i - 4 * Size]), MinChannel(pixels[i + 4 * Size])));
+            if (value >= background + 25) _markerPixels[i] = 2;
+        }
+    }
+
+    private static int MinChannel(int pixel)
+    {
+        var (r, g, b) = Channels(pixel);
+        return Math.Min(r, Math.Min(g, b));
+    }
+
+    private static bool HasWhiteAmmoReadout(ReadOnlySpan<int> pixels, Point center, int side)
+    {
+        int ink = 0;
+        for (int y = center.Y - 8; y <= center.Y + 8; y++)
+        for (int dx = 98; dx <= 140; dx++)
+        {
+            int x = center.X + side * dx;
+            if ((uint)x >= Size) continue;
+            var (r, g, b) = Channels(pixels[y * Size + x]);
+            int min = Math.Min(r, Math.Min(g, b));
+            if (min >= 95 && Math.Max(r, Math.Max(g, b)) - min <= 70 && ++ink >= 65) return true;
+        }
+        return false;
+    }
+
+    private static int RedExcess(int pixel)
+    {
+        var (r, g, b) = Channels(pixel);
+        return r - Math.Max(g, b);
+    }
+
+    // The HUD adds red even over orange scenery. Rock and hull highlights tend
+    // to increase green above blue along with their increase in red.
+    private static int RedMarkerStrength(int r, int g, int b) => Math.Max(0, r - g - 3 * Math.Max(0, g - b) / 2);
+    private const int RedArrowCore = 40;
+
+    private static bool IsArrowCore(byte mask, int pixel, TargetMarkerColor color)
+    {
+        if (mask != 1) return false;
+        if (color == TargetMarkerColor.White) return true;
+        var (r, g, b) = Channels(pixel);
+        return RedMarkerStrength(r, g, b) >= RedArrowCore;
+    }
+
+    private void SeparateRedArrowFromScenery(ReadOnlySpan<int> pixels)
+    {
+        // Against an orange planet, the pointer is redder than its immediate background.
+        // Compare to eight surrounding samples so a lit surface isn't one solid red marker.
+        const int d = 8, row = d * Size;
+        for (int y = Middle - 156; y <= Middle + 156; y++)
+        for (int x = Middle - 156; x <= Middle + 156; x++)
+        {
+            int i = y * Size + x;
+            if (_markerPixels[i] == 0) continue;
+            var (r, g, b) = Channels(pixels[i]);
+            int around = RedExcess(pixels[i-d]) + RedExcess(pixels[i+d]) + RedExcess(pixels[i-row]) + RedExcess(pixels[i+row])
+                + RedExcess(pixels[i-row-d]) + RedExcess(pixels[i-row+d]) + RedExcess(pixels[i+row-d]) + RedExcess(pixels[i+row+d]);
+            if (2 * (r - g) <= 3 * Math.Max(0, g - b) + 6 || RedExcess(pixels[i]) <= around / 8 + 6)
+                _markerPixels[i] = 0;
+        }
+    }
+
+    private Point? FindArrow(Point sight, ReadOnlySpan<int> pixels, TargetMarkerColor color, bool rankContrast, Point? previous)
+    {
+        // A swung white sight can put one of its own bars directly at the
+        // direction-pointer radius. The turret's measured sight supplies this mask.
+        if (color == TargetMarkerColor.White && HasWhiteSightStrokes(pixels, sight))
+        {
+            for (int dy = -67; dy <= 67; dy++)
+            for (int dx = -67; dx <= 67; dx++)
+            {
+                int x = Math.Abs(dx), y = Math.Abs(dy), r2 = dx * dx + dy * dy;
+                if ((x >= 35 && y <= 6) || (y >= 35 && x <= 6) ||
+                    (r2 >= 53 * 53 && r2 <= 62 * 62) || (y <= 28 && r2 >= 44 * 44 && r2 <= 54 * 54))
+                    _markerPixels[(sight.Y + dy) * Size + sight.X + dx] = 0;
+            }
+        }
+        // The white ammo readouts flank the Starfarer sight at the pointer's radius.
+        var c = new Point(Middle, Middle);
+        bool ammo = HasWhiteAmmoReadout(pixels, sight, -1) && HasWhiteAmmoReadout(pixels, sight, 1);
+        _arrows.Clear();
+        // In the extended projection the pyramid tapers outward, with its box
+        // farther inward on the same bearing.
+        for (int y = c.Y - 149; y <= c.Y + 149; y++)
+        for (int x = c.X - 149; x <= c.X + 149; x++)
+        {
+            if (_markerPixels[y * Size + x] == 0) continue;
+            int dx = x - c.X, dy = y - c.Y;
+            bool overReadout = ammo && Math.Abs(y - sight.Y) <= 11 && Math.Abs(x - sight.X) is >= 95 and <= 142;
+            if (overReadout && color == TargetMarkerColor.White) continue;
+            var squared = dx * dx + dy * dy;
+            if (squared < 117 * 117 || squared > 145 * 145) continue;
+            var length = Math.Sqrt(squared);
+            double ux = dx / length, uy = dy / length;
+            int At(int along, int across) => (y + (int)Math.Round(uy * along + ux * across)) * Size
+                + x + (int)Math.Round(ux * along - uy * across);
+
+            if (_markerPixels[At(0, 6)] != 0 || _markerPixels[At(0, -6)] != 0) continue;
+            // The fine pointer can appear as an outline or be partly crossed by a cyan
+            // sight bar. Count its length along this bearing across several parallel rows.
+            int occupied = 0, ink = 0, brightPointer = 0;
+            for (int along = -4; along <= 8; along++)
+            {
+                int row = 0;
+                for (int across = -2; across <= 2; across++)
+                {
+                    int i = At(along, across);
+                    var value = _markerPixels[i];
+                    if (value != 0) row++;
+                    if (IsArrowCore(value, pixels[i], color)) brightPointer++;
+                }
+                if (row > 0) occupied++;
+                ink += row;
+            }
+            if (occupied < 9 || ink < 14 || brightPointer < 3) continue;
+            int boxPixels = 0, brightBox = 0;
+            int minAlong = 0, maxAlong = -26, minAcross = 6, maxAcross = -6;
+            for (int along = -26; along <= -12; along++)
+            for (int across = -6; across <= 6; across++)
+            {
+                int i = At(along, across);
+                var value = _markerPixels[i];
+                if (value == 0) continue;
+                boxPixels++;
+                if (IsArrowCore(value, pixels[i], color)) brightBox++;
+                if (overReadout)
+                {
+                    minAlong = Math.Min(minAlong, along); maxAlong = Math.Max(maxAlong, along);
+                    minAcross = Math.Min(minAcross, across); maxAcross = Math.Max(maxAcross, across);
+                }
+            }
+            // Where the last digit crosses the pointer, an edge-on red backing box
+            // can survive as a short transverse bar. It must be separate from the pointer.
+            bool edgeOn = overReadout && color == TargetMarkerColor.Red && boxPixels is >= 9 and <= 35 &&
+                brightBox >= 6 && maxAlong - minAlong <= 3 && maxAcross - minAcross >= 6;
+            if (edgeOn)
+            {
+                bool gap = false;
+                for (int along = -11; along <= -5 && !gap; along++)
+                    gap = _markerPixels[At(along, -1)] == 0 && _markerPixels[At(along, 0)] == 0 && _markerPixels[At(along, 1)] == 0;
+                edgeOn = gap;
+            }
+            if ((!edgeOn && boxPixels < 20) || brightBox < 3 || !IsCompactStroke(y * Size + x)) continue;
+            // The backing box has ink on both sides of an opening. A single
+            // bright streak can fill both search windows without having a box.
+            bool hasOpening = edgeOn;
+            for (int offset = -3; offset <= 3 && !hasOpening; offset++)
+            {
+                int openRows = 0;
+                for (int along = -27; along < -7; along++)
+                {
+                    int middle = At(along, offset), low = At(along, offset - 1), high = At(along, offset + 1);
+                    bool open = _markerPixels[middle] == 0 && _markerPixels[low] == 0 && _markerPixels[high] == 0;
+                    if (!open && color != TargetMarkerColor.Red) continue;
+                    // Viewed edge-on, the box has two red ends separated by a dimmer red face.
+                    int edge = open ? 0 : Math.Max(75,
+                        40 + Math.Max(RedExcess(pixels[middle]), Math.Max(RedExcess(pixels[low]), RedExcess(pixels[high]))));
+                    bool left = false, right = false;
+                    for (int side = 3; side <= 8 && !(left && right); side++)
+                    {
+                        int l = At(along, offset - side), r = At(along, offset + side);
+                        left |= _markerPixels[l] != 0 && (open || RedExcess(pixels[l]) >= edge);
+                        right |= _markerPixels[r] != 0 && (open || RedExcess(pixels[r]) >= edge);
+                    }
+                    if (left && right && ++openRows >= 2) { hasOpening = true; break; }
+                }
+            }
+            if (!hasOpening) continue;
+            int contrast = 0;
+            if (rankContrast)
+            {
+                for (int along = -3; along <= 6; along++)
+                {
+                    int peak = int.MinValue;
+                    for (int across = -2; across <= 2; across++) peak = Math.Max(peak, RedExcess(pixels[At(along, across)]));
+                    contrast += peak - Math.Max(RedExcess(pixels[At(along, -7)]), RedExcess(pixels[At(along, 7)]));
+                }
+                if (contrast <= 220) continue;
+            }
+            var point = new Point(x, y);
+            int group = _arrows.FindIndex(a => DistanceSquared(a.Position, point) <= 24 * 24);
+            if (group < 0) _arrows.Add((point, contrast));
+            else if (contrast > _arrows[group].Score) _arrows[group] = (point, contrast);
+        }
+        if (_arrows.Count == 0) return null;
+        if (_arrows.Count == 1) return _arrows[0].Position;
+        if (previous is { } last)
+        {
+            var nearest = _arrows.MinBy(a => DistanceSquared(a.Position, last));
+            if (DistanceSquared(nearest.Position, last) <= 24 * 24) return nearest.Position;
+        }
+        if (!rankContrast) return null;
+        _arrows.Sort((a, b) => b.Score.CompareTo(a.Score));
+        return _arrows[0].Score - _arrows[1].Score >= 80 ? _arrows[0].Position : null;
+    }
+
+    private static bool HasWhiteSightStrokes(ReadOnlySpan<int> pixels, Point center)
+    {
+        int origin = center.Y * Size + center.X, hits = 0;
+        ReadOnlySpan<int> directions = [1, -1, Size, -Size];
+        foreach (int direction in directions)
+        for (int distance = 46; distance <= 54; distance++)
+        {
+            if (!IsTargetPixel(pixels[origin + direction * distance], TargetMarkerColor.White)) continue;
+            hits++;
+            break;
+        }
+        return hits >= 2;
+    }
+}

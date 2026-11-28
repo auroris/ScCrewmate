@@ -110,7 +110,8 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
                 throw new InvalidOperationException($"vJoy device {_id} has no {axis} axis.");
             }
 
-            SetAxis(JoystickMath.ToRaw(value, range.Min, range.Max), _id, Usage(axis));
+            if (!SetAxis(JoystickMath.ToRaw(value, range.Min, range.Max), _id, Usage(axis)))
+                throw new InvalidOperationException($"vJoy device {_id} did not accept the {axis} axis update.");
         }
     }
 
@@ -124,7 +125,8 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
                 throw new ArgumentOutOfRangeException(nameof(button), $"vJoy device {_id} has buttons 1 to {_buttonCount}.");
             }
 
-            SetBtn(pressed, _id, (byte)button);
+            if (!SetBtn(pressed, _id, (byte)button))
+                throw new InvalidOperationException($"vJoy device {_id} did not accept the button {button} update.");
         }
     }
 

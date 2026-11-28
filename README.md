@@ -2,7 +2,7 @@
 
 ScCrewmate is a Star Citizen assistant for a two-PC multibox setup. An alt account sits in a
 ship's turret on the alt PC, and ScCrewmate works that turret and repeats selected keys from
-the main PC. It reads the game screen and sends ordinary keyboard and mouse input.
+the main PC. It reads the game screen and uses vJoy for turret steering and firing.
 
 ScCrewmate is a personal project and is unaffiliated with Cloud Imperium Games.
 
@@ -15,10 +15,10 @@ the order.
 | Program | Runs on | Working | Planned |
 |---|---|---|---|
 | `sc-remote` | Main PC, beside the keyboard | Up-arrow autorun, sending 5, T and Alt+T to the alt PC, the attention button | Recording store terminals |
-| `sc-agent` | Alt PC, beside the turret client | Pressing 5, T and Alt+T when the main PC does, starting and stopping fire on the attention button | Firing on a green targeting brace, following the target reticle, recentering with C, reading position |
+| `sc-agent` | Alt PC, beside the turret client | Following a selected target, firing on a bright green auto-aim ring, attention button, key repeating | Recentering with C, reading position |
 
 The working features pass their unit tests, and both programs start, install the keyboard
-listener and exchange datagrams on one PC. They have yet to be tried with the game running.
+listener and exchange datagrams on one PC. HUD recognition is tested against turret screenshots.
 
 ## Run
 
@@ -28,7 +28,8 @@ Build and test with the .NET 11 SDK:
 dotnet test ScCrewmate.slnx
 ```
 
-Start the agent on the alt PC. Windows asks once whether `sc-agent` may receive network
+The Windows .NET 11 SDK includes the Windows Desktop Runtime that the agent uses to
+encode PNG screenshots. Start the agent on the alt PC. Windows asks once whether `sc-agent` may receive network
 traffic; allow it on the private network.
 
 ```bash
@@ -50,6 +51,8 @@ dotnet run --project src/ScCrewmate.Remote -- --agent ALTPC
 | `sc-agent` | `--controls keyboard` or `vjoy` | `keyboard` | How the agent operates the game. See [Virtual joystick](#virtual-joystick). |
 | `sc-agent` | `--vjoy-device <number>` | `1` | The vJoy device to feed. |
 | `sc-agent` | `--bind` | off | Runs the binding helper in place of the console. |
+| `sc-agent` | `--debug` | off | Centers the stick on the first frame with no position cue. |
+| `sc-agent` | `--target-color auto`, `red` or `white` | `auto` | Restricts tracking to the specified color when you know the selected contact's marker. |
 | `sc-agent` | `--port <number>` | `47815` | UDP port that receives targeting keys. |
 | `sc-agent` | `--game-window <patterns>` | `Star Citizen` | The window that must have focus before the agent presses a key. |
 
@@ -64,12 +67,12 @@ ScCrewmate agent (alt PC)
 
   [T] In turret (manual switch)                   YES
 
-  [1] Fire while the targeting brace is green     off  (planned)
-  [2] Follow the target reticle                   off  (planned)
+  [1] Fire while the auto-aim ring is green       ON  - holding fire
+  [2] Follow the selected target                   ON  - following arrow
   [3] Hold C to recenter when there is no target  off  (planned)
-  [4] Repeat 5, T and Alt+T from the main PC      ON  - pressed 3, skipped 0, last untarget
+  [4] Repeat 5, T and Alt+T from the main PC      off
   [5] Read position from the screen               off  (planned)
-  [6] Attention button engages or stops fire      ON  - holding fire
+  [6] Attention button engages or stops the turret off
 
   [K] Turn everything off    [Q] Quit
 ```
@@ -127,51 +130,128 @@ The agent accepts four named commands over UDP and nothing else: the three targe
 and the attention button. Traffic on that port can do only what those commands do, and only
 while the matching feature is switched on in the agent console.
 
+## Turret gunner
+
+The gunner uses the installed LIVE build's default Joystick / HOTAS bindings on the alt PC.
+X controls turret yaw, Y controls pitch, and button 1 is **Vehicles - Weapons → Weapon Preset - Fire**.
+Start the agent from the repository root with the [virtual joystick](#virtual-joystick).
+
+```powershell
+dotnet run --project src/ScCrewmate.Agent -- --controls vjoy
+```
+
+For a steering-only run, press `T` in the agent console to mark the alt as seated, then
+press `2` for tracking. Leave auto-fire (`1`), key repeating (`4`) and attention (`6`) off.
+Return focus to the game and select a target there. These controls work with the agent alone.
+
+The agent follows the selected target's red or white direction arrow for a distant bearing.
+It recognizes the standard and enlarged turret sights automatically, including the larger
+white Starfarer sight. Logged pixel offsets refer to the full game screenshot at either size.
+The direction marker is a 3D pyramid over a box. It shows the selected ship's
+bearing relative to the turret. The two shapes can touch in projection as that
+bearing changes. Once it confirms a bearing, the gunner compares the appearance of both
+parts in a narrow arc on the next capture. A new bearing still needs two agreeing
+captures. With the selected-contact panel visible, it also recognizes the compact
+red silhouette when the pyramid overlaps the box. Steering uses the marker's
+position around the ring. On the Starfarer,
+it can read the red pointer where it crosses the white ammunition count. A change of
+marker color in automatic mode needs either a named four-corner box or two
+consecutive position cues of the new color in the same area. The visible ship box and matching nameplate take
+priority over an arrow. When the selected target
+is on screen, the brackets or rotating four-corner box give its position. The gunner
+uses the last two measured positions to look one capture ahead, up to 50 ms. It eases
+the stick as the ship approaches the sight and holds the applied turn when aligned.
+The nameplate is optional for every ship. To acquire a ship with its nameplate hidden, the
+gunner checks the FACTION and VELOCITY labels on the selected-contact panel and
+looks for four matching corner glyphs in two consecutive captures. It then follows
+the corners by their center and diagonal. When a previously observed nameplate
+remains visible and the corners are covered, the gunner can use the label's color,
+position and width to guide steering for up to 150 ms after the last measured box.
+
+When every position cue disappears, production holds the last applied turn as long as
+the ring stays green and for 150 ms after the first frame where it fades. It then eases
+the axes to neutral over 200 ms. A loss without recent green starts the 200 ms decay
+immediately. A fresh position cue resumes steering immediately. For visual testing,
+start the agent with `--controls vjoy --debug` to center the stick as soon as the last
+cue disappears. Losing game focus, pausing, or switching tracking off centers the axes
+immediately in both modes.
+
+The agent reads the thin auto-aim ring on the four-bar sight, the sight with two
+curved sides, and the Starfarer's rotated red bars. It checks the ring at the
+capture's resolution so the enlarged sight's one-pixel stroke stays visible as
+its radius changes from about 91 to 99 pixels. It checks the stroke against the
+background on both sides of the ring.
+Bright green on the ring indicates a firing solution, including when the
+brackets are obscured. With auto-fire enabled (`1`), joystick button 1 is held only
+while the current capture shows that green ring. Switching away from the game releases
+the button and centers the stick. `K` switches everything off.
+
+The HUD regression images cover three arrow directions, close and distant targets,
+cleared targets, rolled ship boxes, and nameplates obscured by the sight or gun-count display.
+The agent reads the focused game window through Windows Graphics Capture, the method OBS
+labels “Windows 10 (1903 and up).” It crops the window to its client area, uses the newest
+available frame, and timestamps it with the compositor's capture time. A 1080p client is
+read at native resolution. Other client heights are scaled to 1080p for the HUD reader.
+The separate [offline HUD detector experiment](tools/hud_detector/README.md) measures arrow
+and bracket recognition on the saved runs.
+
+In the tested LIVE bindings,
+positive vJoy X turns right and positive vJoy Y raises the sight. Start with tracking alone
+to check steering on your setup.
+
+The vJoy agent displays its CSV path at startup. Running it from a checkout writes
+CSVs and screenshots to `captures/runs/` in that checkout. A standalone install
+writes to `%LOCALAPPDATA%\ScCrewmate\logs`. Git ignores the local `captures/`
+archive. The small HUD test fixtures live in `tests/ScCrewmate.Tests/Hud/`.
+
+Each CSV row
+identifies the captured frame with UTC, milliseconds since the log started, and the gap
+since the previous capture. Filter `solution_event` for `gained` and `lost` to find
+the first captured frame showing each change in the green ring. The change can occur
+anywhere between that frame and the previous capture. `initial_on`, `initial_off` and
+`gap` mark the boundaries of observation. `bracket_event` tracks box visibility
+independently. The log also records the sight position, the measured and predicted aim
+offsets in 1080p-scale pixels (positive right and down), the applied vJoy axes (positive
+right and up), and the fire-button state. `continued_box` identifies four-corner
+measurements made without a confirmed nameplate. `panel_confirmed_box` marks positions
+corroborated by the selected-contact panel. `marker_color` identifies red and white
+position readings. `steering` records tracking, holding
+the last turn, decaying, or neutral. The filename identifies the run as debug or
+production. Logging works during steering-only runs.
+
+When the HUD goes from a position cue (brackets, nameplate prediction, or direction arrow)
+to no cue, the agent saves two full-game PNGs in a folder beside the CSV with the same
+base name. `frame-000468-tracked.png` and `frame-000469-lost.png`, for example, show
+the last tracked capture and the first missed capture. Look up those frame numbers in
+the CSV for their timestamps and stick positions. A continuous loss produces one pair,
+including when production is still holding its last turn.
+
 ## Attention button
 
-Mouse button 5 on the main PC tells the alt's turret to start or stop firing. What a press
-does depends on what the turret is doing:
-
-| Turret state | A press does |
-|---|---|
-| Firing | Stops firing. |
-| Idle, with a target reticle | Engages: holds the fire button until the next press. |
-| Idle, with no target reticle | Nothing. The agent console shows `pressed, no target`. |
-
-Switch the feature on in both consoles. The remote sends a press made in the primary game
-window or the Moonlight window, and the press also reaches the game as usual. The agent acts
-on it while the turret switch reads `YES`, and shows `FIRING` or `holding fire`. Leaving the
-turret, switching the feature off, `K` and `Q` all stop firing.
-
-Engaging holds joystick button 4, so the agent needs `--controls vjoy` and `Fire turret
-weapons` bound to that button. Stopping works whichever window has focus on the alt PC;
-engaging needs the game window in focus.
-
-The agent cannot see the target reticle yet. Until screen reading is built it treats a
-target as always present, so a press on an idle turret always engages.
-
-Validation on 25 November 2026, on the alt PC with the game closed: attention commands sent
-over UDP switched vJoy button 4 on and off in turn, commands sent while the turret switch
-read `no` left the button released, and `K` released a held button. The mouse listener on
-the main PC and firing in the game remain to be tried.
+If enabled on both PCs, mouse button 5 on the main PC can engage a manually selected target
+or pause the gunner. An engagement uses the same tracking and green-ring checks as the
+automatic switches. Pressing the button during an engagement or while auto-fire has a
+target releases fire and centers the stick. A further press with a selected target resumes.
+Losing the target ends a button-initiated engagement. The automatic switches continue
+waiting for the next manual selection.
 
 ## Virtual joystick
 
 With `--controls vjoy` the agent operates the game through a vJoy virtual joystick, which
 the game reads like a physical stick. Joystick buttons stay out of the chat box and leave
-the alt's keyboard and mouse free, and the axes will steer the turret when tracking is built.
+the alt's keyboard and mouse free. The axes steer the turret.
 
 The agent uses this layout on the vJoy device:
 
 | Control | Game function | Used by |
 |---|---|---|
-| Button 1 | Target nearest | Targeting keys |
+| Button 1 | Vehicles - Weapons → Weapon Preset - Fire | Attention button, auto-fire |
 | Button 2 | Target under cursor | Targeting keys |
 | Button 3 | Untarget | Targeting keys |
-| Button 4 | Fire turret weapons | Attention button, auto-fire (planned) |
+| Button 4 | Target nearest | Optional targeting-key repeat |
 | Button 5 | Recenter turret (hold) | Recenter (planned) |
-| X axis | Turret yaw | Tracking (planned) |
-| Y axis | Turret pitch | Tracking (planned) |
+| X axis | Turret yaw | Tracking |
+| Y axis | Turret pitch | Tracking |
 
 Set it up once on the alt PC:
 

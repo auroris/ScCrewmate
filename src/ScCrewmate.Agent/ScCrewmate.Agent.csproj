@@ -2,11 +2,13 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net11.0-windows</TargetFramework>
+    <TargetFramework>net11.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.18362.0</SupportedOSPlatformVersion>
     <AssemblyName>sc-agent</AssemblyName>
   </PropertyGroup>
 
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <ProjectReference Include="..\ScCrewmate.Core\ScCrewmate.Core.csproj" />
     <ProjectReference Include="..\ScCrewmate.Windows\ScCrewmate.Windows.csproj" />
   </ItemGroup>

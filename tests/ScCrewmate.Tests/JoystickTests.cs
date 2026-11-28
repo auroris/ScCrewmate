@@ -18,7 +18,7 @@ public class JoystickTests
     private static readonly Func<TimeSpan, Task> NoDelay = _ => Task.CompletedTask;
 
     [Theory]
-    [InlineData(RemoteCommand.TargetNearest, "button 1 down,button 1 up")]
+    [InlineData(RemoteCommand.TargetNearest, "button 4 down,button 4 up")]
     [InlineData(RemoteCommand.TargetUnderCursor, "button 2 down,button 2 up")]
     [InlineData(RemoteCommand.Untarget, "button 3 down,button 3 up")]
     public async Task JoystickTargetingTapsTheMappedButton(RemoteCommand action, string expected)
@@ -81,7 +81,7 @@ public class JoystickTests
 
         await helper.PulseAsync(ControlMap.Fire);
 
-        Assert.Equal(["button 4 down", "reset"], joystick.Events);
+        Assert.Equal(["button 1 down", "reset"], joystick.Events);
         Assert.Equal(6, waits.Count);
         Assert.Equal(BindingHelper.PulseLength, waits[^1]);
         Assert.Contains("moving in 5...", output.ToString());
