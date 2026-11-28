@@ -132,7 +132,7 @@ namespace ScCrewmate.Core
                 var p = new Viewport(width, height, _largeSight).ToFrame(arrow.Position);
                 return (p.X, p.Y);
             }
-            if (sight.Cue == TargetCue.Brackets && sight.TargetOffset is { } target && sight.SightOffset is { } center)
+            if (sight.Cue is TargetCue.Brackets or TargetCue.LockReticle && sight.TargetOffset is { } target && sight.SightOffset is { } center)
                 return (width / 2 + center.X + target.X, height / 2 + center.Y + target.Y);
             return null;
         }

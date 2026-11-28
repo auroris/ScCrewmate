@@ -160,7 +160,7 @@ static string RunLogFolder()
 
 async Task ReadTurretAsync(TurretGunner controller, CancellationToken stop)
 {
-    using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(33));
+    using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(16));
     await using var screenshots = new TrackingLossScreenshots(Path.ChangeExtension(logPath, null));
     StreamWriter? logFile = null;
     TurretSolutionLog? log = null;
@@ -206,6 +206,7 @@ async Task ReadTurretAsync(TurretGunner controller, CancellationToken stop)
             {
                 TargetCue.DirectionArrow => "following arrow",
                 TargetCue.Brackets => "tracking brackets",
+                TargetCue.LockReticle => "tracking green lock",
                 TargetCue.Predicted => "following nameplate prediction",
                 _ => sample.Steering switch
                 {

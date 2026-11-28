@@ -15,6 +15,7 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
     TrackingMode mode = TrackingMode.Production)
 {
     private readonly Lock _sync = new();
+    private readonly TurretController _controller = new();
     private bool _track, _autoFire, _attention;
     private bool _engagedByButton, _paused, _firing, _followingBrackets;
     private double _x, _y;
@@ -47,26 +48,50 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         {
             bool active = _track || _autoFire || _attention;
             bool wasGreen = _sight.GreenRing;
+            bool hadCapture = _sight.CapturedAt.HasValue;
             bool focused = active && gameFocused();
             _sight = focused ? readSight() : default;
-            // The previous poll must have seen green, so a second missed capture always releases.
-            bool holdThroughMiss = _firing && wasGreen && _sight.CapturedAt is null &&
-                _sight.Ring == AimRing.Unseen && focused && gameFocused();
+            // The previous poll must have supplied a fresh frame, so a second missed capture always releases.
+            bool singleMiss = _sight.CapturedAt is null && _sight.Ring == AimRing.Unseen && focused && gameFocused();
+            bool holdThroughMiss = _firing && wasGreen && singleMiss;
+            bool holdSteeringThroughMiss = mode == TrackingMode.Production && hadCapture && singleMiss && (_x != 0 || _y != 0);
             bool predicting = _followingBrackets && _sight.Cue == TargetCue.Predicted;
             bool hasPosition = _sight.HasTarget || predicting;
             bool steer = !_paused && (_track || _engagedByButton);
-            if (wasGreen && !_sight.GreenRing) _greenFadedAt = _sight.CapturedAt;
+            if (wasGreen && !_sight.GreenRing && _sight.CapturedAt.HasValue) _greenFadedAt = _sight.CapturedAt;
 
             double x = 0, y = 0;
             var state = SteeringState.Neutral;
             if (steer && hasPosition)
             {
-                // A centered stick moves the game sight. Keep an already aligned turn.
-                bool hold = _followingBrackets && (_sight.TargetCentered || (predicting && _sight.GreenRing));
-                (x, y) = hold ? (_x, _y) : (_sight.X, _sight.Y);
+                if (_sight.Cue == TargetCue.DirectionArrow)
+                {
+                    _controller.Reset();
+                    (x, y) = (_sight.X, _sight.Y);
+                    _followingBrackets = false;
+                }
+                else
+                {
+                    var offset = _sight.TargetOffset ?? _sight.AimOffset;
+                    if (offset is { } error)
+                    {
+                        (x, y) = _controller.Update(error.X, error.Y, _sight.SightScale, _sight.CapturedAt,
+                            allowIntegral: _sight.Cue != TargetCue.Predicted);
+                    }
+                    else
+                    {
+                        // Synthetic unit-test sights without pixel offsets supply stick deflections directly.
+                        bool hold = _followingBrackets && (_sight.TargetCentered || (predicting && _sight.GreenRing));
+                        (x, y) = hold ? (_x, _y) : (_sight.X, _sight.Y);
+                    }
+                    _followingBrackets = true;
+                }
                 _lostTurn = null;
-                _followingBrackets = _sight.Cue == TargetCue.Brackets || predicting;
                 state = SteeringState.Tracking;
+            }
+            else if (steer && holdSteeringThroughMiss)
+            {
+                (x, y, state) = (_x, _y, SteeringState.HoldingTurn);
             }
             else if (steer && mode == TrackingMode.Production && _sight.CapturedAt is { } time && (_x != 0 || _y != 0))
             {
@@ -105,6 +130,7 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         _followingBrackets = false;
         _lostTurn = null;
         _greenFadedAt = null;
+        _controller.Reset();
     }
 
     public AttentionResult Attention()

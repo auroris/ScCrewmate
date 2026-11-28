@@ -488,3 +488,4 @@ $RECYCLE.BIN/
 
 # Local game captures, recordings and their telemetry
 /captures/
+.venv/

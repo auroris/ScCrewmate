@@ -105,7 +105,7 @@ public sealed class TurretCapture(WindowMatcher gameWindow, TargetMarkerColor? s
     {
         lock (_arrival)
         {
-            if (!_frameReady) Monitor.Wait(_arrival, 35);
+            if (!_frameReady) Monitor.Wait(_arrival, 50);
             _frameReady = false;
         }
         Direct3D11CaptureFrame? latest = null;

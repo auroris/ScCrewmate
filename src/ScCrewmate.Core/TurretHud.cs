@@ -2,19 +2,20 @@ using System.Diagnostics;
 
 namespace ScCrewmate.Core;
 
-public enum TargetCue { None, DirectionArrow, Brackets, Predicted }
+public enum TargetCue { None, DirectionArrow, Brackets, Predicted, LockReticle }
 public enum AimRing { Unseen, Idle, Green }
 public enum TargetMarkerColor { Red, White }
 
 /// <summary>Joystick corrections are relative to the moving sight. Positive Y points down on screen.</summary>
 public readonly record struct TurretSight(TargetCue Cue, double X, double Y, AimRing Ring)
 {
-    public bool HasTarget => Cue is TargetCue.DirectionArrow or TargetCue.Brackets;
+    public bool HasTarget => Cue is TargetCue.DirectionArrow or TargetCue.Brackets or TargetCue.LockReticle;
     public bool GreenRing => Ring == AimRing.Green;
     public bool TargetCentered { get; init; }
     public bool MatchedPreviousBox { get; init; }
     public bool TemporalBox { get; init; }
     public bool PanelConfirmedBox { get; init; }
+    public double SightScale { get; init; } = 1;
     public TargetMarkerColor? MarkerColor { get; init; }
     public (int X, int Y)? TargetOffset { get; init; }
     public (int X, int Y)? AimOffset { get; init; }
@@ -37,6 +38,8 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
     private bool _largeSight;
     private readonly ShipTargetBox _shipBox = new();
     private readonly ShipTargetBox.CornerContinuation _cornerContinuation = new();
+    private readonly GreenLockReticle _greenLock = new();
+    private readonly TargetTrackFilter _trackFilter = new();
     private long _lastFullBoxTime;
     private readonly List<Point> _left = [], _right = [], _bottom = [];
     private readonly List<(Point Position, int Score)> _arrows = [];
@@ -58,6 +61,7 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
     private long _lastPositionTime;
     private TargetMarkerColor? _lastColor;
     private MarkerReading? _pendingMarker, _lastMarker;
+    private (Point Center, bool Large, long Time)? _lastSight;
     private static readonly Point[] RingSamples = MakeRingSamples(RingRadius);
     private static readonly Point[] LargeRingSamples = MakeRingSamples(RingRadius * LargeSightScale);
     private static readonly Point[] ExpandedLargeRingSamples = MakeRingSamples(ExpandedLargeRingRadius);
@@ -98,11 +102,14 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
         ReadOnlySpan<int> pixels = frame;
         if (large)
         {
+            Span<int> sourceX = stackalloc int[Size];
+            for (int x = 0; x < Size; x++) sourceX[x] = ((left + x) * 8 + 4) / 5;
             for (int y = 0; y < Size; y++)
             {
                 int row = ((top + y) * 8 + 4) / 5 * width;
+                int dest = y * Size;
                 for (int x = 0; x < Size; x++)
-                    _centerPixels[y * Size + x] = frame[row + ((left + x) * 8 + 4) / 5];
+                    _centerPixels[dest + x] = frame[row + sourceX[x]];
             }
             pixels = _centerPixels;
         }
@@ -129,19 +136,41 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
         // arrow continues to orbit the center of the viewport.
         const int travel = Middle - 70;
         int arcRadius = viewport.Large ? 47 : 50;
-        var center = FindSight(pixels, 28) ?? FindArcSight(pixels, 28, arcRadius)
+        Point? priorSight = _lastSight is { } trackedSight && trackedSight.Large == viewport.Large &&
+            capturedAt.HasValue && Recent(trackedSight.Time, capturedAt) ? trackedSight.Center : null;
+
+        Point? center = null;
+        if (priorSight is { } near)
+        {
+            center = FindSightAround(pixels, near, 28, travel)
+                ?? (viewport.Large ? FindSightAround(pixels, near, 28, travel, expandedRing: true) : null)
+                ?? FindArcSightAround(pixels, near, 28, travel, arcRadius)
+                ?? (arcRadius == 50 ? null : FindArcSightAround(pixels, near, 28, travel))
+                ?? FindArcSightAround(pixels, near, 28, travel, 53);
+        }
+        center ??= FindSight(pixels, 28) ?? FindArcSight(pixels, 28, arcRadius)
             ?? FindSight(pixels, travel)
             ?? (viewport.Large ? FindSight(pixels, travel, expandedRing: true) : null)
             ?? FindArcSight(pixels, travel, arcRadius)
             ?? (arcRadius == 50 ? null : FindArcSight(pixels, travel))
             ?? FindArcSight(pixels, travel, 53) ?? FindRolledRedSight(pixels, travel);
+        // When a canopy strut, bright cockpit LED, or tracer momentarily obscures one of the four bars
+        // on an already-tracked sight, keep lock via 3-of-4 bars + strong ring confirmation nearby.
+        if (center is null && priorSight is { } recent)
+        {
+            center = FindSightAround(pixels, recent, 18, travel, minBars: 3)
+                ?? (viewport.Large ? FindSightAround(pixels, recent, 18, travel, expandedRing: true, minBars: 3) : null);
+        }
         if (center is not { } c)
         {
             _lastBox = _previousBox = null;
             _pendingMarker = _lastMarker = null;
+            _lastSight = null;
+            _trackFilter.Reset();
             if (!_trackedArrow.Confirmed) _trackedArrow.Clear();
             return default;
         }
+        if (capturedAt is { } sightTime) _lastSight = (c, viewport.Large, sightTime);
         if (_lastBox.HasValue && (capturedAt is not { } now || now <= _lastPositionTime ||
             Stopwatch.GetElapsedTime(_lastPositionTime, now).TotalMilliseconds > MaxPredictionAgeMs))
             _lastBox = _previousBox = null;
@@ -149,6 +178,7 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
         {
             Ring = IsRingGreen(frame, viewport, c) ? AimRing.Green : AimRing.Idle,
             SightOffset = (c.X - Middle, c.Y - Middle),
+            SightScale = viewport.Scale,
             CapturedAt = capturedAt,
         };
         var preferred = selectedColor ?? _lastColor ?? TargetMarkerColor.Red;
@@ -165,12 +195,19 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
         var last = _lastMarker;
         bool withheld = candidate is { } proposed && NeedsConfirmation(proposed, last, capturedAt, viewport.Large) &&
             !AgreesWith(pending, proposed);
-        if (last is { Sight.Cue: TargetCue.Brackets or TargetCue.Predicted } && (candidate is null || (candidate.Value.Sight.MarkerColor == _lastColor &&
+        if (last is { Sight.Cue: TargetCue.Brackets or TargetCue.Predicted or TargetCue.LockReticle } &&
+            (candidate is null || (candidate.Value.Sight.MarkerColor == _lastColor &&
             (candidate.Value.Sight.Cue != TargetCue.Brackets || (withheld && !candidate.Value.NamedBox)))) &&
             RecoverBox(frame, viewport, c, sight, contactPanel) is { } recovered)
         {
             candidate = recovered;
             withheld = false;
+        }
+        if ((candidate is null || withheld) && sight.GreenRing && capturedAt.HasValue &&
+            ReadGreenLock(frame, viewport, c, sight, last, capturedAt) is { } locked)
+        {
+            candidate = locked;
+            withheld = NeedsConfirmation(locked, last, capturedAt, viewport.Large) && !AgreesWith(pending, locked);
         }
         _pendingMarker = _lastMarker = null;
         if (candidate is not { } marker)
@@ -197,8 +234,8 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
         {
             _previousBox = changingColor ? null : _lastBox;
             _lastBox = measurement;
-            if (!marker.Sight.TemporalBox) _lastFullBoxTime = measurement.Time;
-            if (measurement.Diagonal is { } diameter && marker.Sight.MarkerColor is { } boxColor)
+            if (!marker.Sight.TemporalBox && marker.Sight.Cue != TargetCue.LockReticle) _lastFullBoxTime = measurement.Time;
+            if (marker.Sight.Cue != TargetCue.LockReticle && measurement.Diagonal is { } diameter && marker.Sight.MarkerColor is { } boxColor)
             {
                 var p = viewport.ToFrame(measurement.Center);
                 _cornerContinuation.Remember(frame, viewport.Width, viewport.Height, boxColor, new(p.X, p.Y, diameter));
@@ -212,6 +249,16 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
         }
         else _trackedArrow.Clear();
         if (marker.Sight.Cue != TargetCue.DirectionArrow && capturedAt.HasValue) _lastPositionTime = capturedAt.Value;
+        if (capturedAt is { } trackTime)
+        {
+            var framePos = viewport.ToFrame(marker.Position);
+            ReadOnlySpan<TargetCandidate> confirmedCandidate =
+            [
+                new TargetCandidate(framePos.X, framePos.Y, marker.Sight.Cue, 1.0, marker.Sight.MarkerColor,
+                    marker.Measurement?.Diagonal, ImmediateConfirm: true),
+            ];
+            _trackFilter.Update(confirmedCandidate, trackTime);
+        }
         _lastColor = marker.Sight.MarkerColor;
         _lastMarker = marker;
         return marker.Sight;
@@ -219,17 +266,29 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
 
     private static bool AgreesWith(MarkerReading? previous, MarkerReading current)
     {
-        if (previous is not { } prior || prior.Sight.MarkerColor != current.Sight.MarkerColor ||
-            prior.Sight.Cue != current.Sight.Cue) return false;
+        if (previous is not { } prior || prior.Sight.MarkerColor != current.Sight.MarkerColor) return false;
+        bool sameCue = prior.Sight.Cue == current.Sight.Cue ||
+            (prior.Sight.Cue == TargetCue.LockReticle && current.Sight.Cue == TargetCue.Brackets);
+        if (!sameCue) return false;
         if (prior.Measurement?.Diagonal is { } before && current.Measurement?.Diagonal is { } after &&
             Math.Abs(after - before) > before * 0.25) return false;
-        if (current.Sight.PanelConfirmedBox && !prior.Sight.PanelConfirmedBox) return false;
+        if (current.Sight.PanelConfirmedBox && !prior.Sight.PanelConfirmedBox && prior.Sight.Cue != TargetCue.LockReticle) return false;
         return Recent(prior.Sight.CapturedAt, current.Sight.CapturedAt) &&
             DistanceSquared(prior.Position, current.Position) <= 24 * 24;
     }
 
     private bool NeedsConfirmation(MarkerReading marker, MarkerReading? last, long? capturedAt, bool large)
     {
+        if (marker.Sight.Cue == TargetCue.LockReticle)
+        {
+            // Confirm immediately when continuing an active nearby track or arrow handoff;
+            // require two agreeing frames on a cold start or large jump.
+            if (!capturedAt.HasValue) return false;
+            if (last is { Sight.HasTarget: true } active && Recent(active.Sight.CapturedAt, capturedAt) &&
+                (active.Sight.Cue == TargetCue.DirectionArrow || DistanceSquared(active.Position, marker.Position) <= 48 * 48))
+                return false;
+            return true;
+        }
         bool changingColor = _lastColor.HasValue && marker.Sight.MarkerColor != _lastColor;
         bool weak = (marker.Sight.Cue == TargetCue.DirectionArrow &&
                 !(_trackedArrow.Confirmed && _trackedArrow.Near(marker.Position, marker.Sight.MarkerColor, capturedAt, large))) ||
@@ -237,6 +296,37 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
         bool jumped = capturedAt.HasValue && marker.NamedBox && last is { Sight.Cue: TargetCue.Brackets } prior &&
             !changingColor && Recent(prior.Sight.CapturedAt, capturedAt) && DistanceSquared(prior.Position, marker.Position) > 96 * 96;
         return jumped || (weak && (changingColor || (capturedAt.HasValue && !AgreesWith(last, marker))));
+    }
+
+    private MarkerReading? ReadGreenLock(ReadOnlySpan<int> frame, Viewport viewport, Point c, TurretSight sight,
+        MarkerReading? last, long? capturedAt)
+    {
+        var nativeSight = viewport.ToFrame(c);
+        var found = _greenLock.Find(frame, viewport.Width, viewport.Height, nativeSight, viewport.Scale);
+        if (found is not { } lockPoint) return null;
+        // Respect pinned marker color: do not lock onto a clearly named opposing-color ship inside the ring.
+        if (selectedColor is { } pinned)
+        {
+            var other = pinned == TargetMarkerColor.Red ? TargetMarkerColor.White : TargetMarkerColor.Red;
+            if (_shipBox.Find(frame, viewport.Width, viewport.Height, other) is { } opposite &&
+                (opposite.X - lockPoint.X) * (opposite.X - lockPoint.X) + (opposite.Y - lockPoint.Y) * (opposite.Y - lockPoint.Y) <= 48 * 48)
+                return null;
+        }
+        var target = viewport.ToSight(lockPoint.X, lockPoint.Y);
+        var aim = target;
+        BoxReading? measurement = null;
+        if (capturedAt is { } time)
+        {
+            var prior = last?.Measurement is { } prev && Recent(prev.Time, time) ? prev : _lastBox;
+            var current = new BoxReading(target, prior?.Diagonal, prior?.NameOffset, time);
+            aim = Project(prior, current);
+            measurement = current;
+        }
+        var lockedSight = FollowBrackets(target, aim, c, sight with { MarkerColor = selectedColor ?? _lastColor }) with
+        {
+            Cue = TargetCue.LockReticle,
+        };
+        return new MarkerReading(lockedSight, target, measurement);
     }
 
     private MarkerReading? RecoverBox(ReadOnlySpan<int> frame, Viewport viewport, Point c, TurretSight sight, bool contactPanel)
@@ -283,7 +373,14 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
             ink += value;
         }
         bool warmScene = color == TargetMarkerColor.Red && ink > pixels.Length / 16;
-        var ship = _shipBox.Find(frame, viewport.Width, viewport.Height, color);
+        (int X, int Y, double Radius)? shipLocality = null;
+        if (capturedAt is { } locTime && _trackFilter.PredictLocality(locTime) is { } pred &&
+            pred.Cue is TargetCue.Brackets or TargetCue.LockReticle or TargetCue.Predicted &&
+            (!pred.Color.HasValue || pred.Color == color))
+        {
+            shipLocality = ((int)Math.Round(pred.PredictedX), (int)Math.Round(pred.PredictedY), pred.Radius);
+        }
+        var ship = _shipBox.Find(frame, viewport.Width, viewport.Height, color, shipLocality);
         bool checkedUnnamed = false;
         // Prefer the four corners near the last measured ship when its label disappears.
         if (ship is null && lastBox is { Diagonal: { } diagonal } previous && capturedAt is { } tick &&
@@ -345,6 +442,11 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
         var previousMarker = _lastMarker ?? _pendingMarker;
         Point? bearing = previousMarker is { Sight.Cue: TargetCue.DirectionArrow } known &&
             known.Sight.MarkerColor == color && Recent(known.Sight.CapturedAt, capturedAt) ? known.Position : null;
+        if (capturedAt is { } arrowTime && _trackFilter.PredictLocality(arrowTime) is { Cue: TargetCue.DirectionArrow } arrowPred &&
+            (!arrowPred.Color.HasValue || arrowPred.Color == color))
+        {
+            bearing = viewport.ToSight((int)Math.Round(arrowPred.PredictedX), (int)Math.Round(arrowPred.PredictedY));
+        }
         var arrow = FindArrow(c, pixels, color, warmScene, bearing);
         if (_trackedArrow.Current(color, capturedAt, viewport.Large) &&
             (arrow is null || !_trackedArrow.Near(arrow.Value, color, capturedAt, viewport.Large)) &&
@@ -415,12 +517,20 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
     }
 
     // In the alternate sight, the two bright arcs are just inside the auto-aim ring.
-    private static Point? FindArcSight(ReadOnlySpan<int> pixels, int travel, int radius = 50)
+    private static Point? FindArcSight(ReadOnlySpan<int> pixels, int travel, int radius = 50) =>
+        FindArcSightBox(pixels, Middle - travel, Middle + travel, Middle - travel, Middle + travel, radius);
+
+    private static Point? FindArcSightAround(ReadOnlySpan<int> pixels, Point anchor, int halfWindow, int travel, int radius = 50) =>
+        FindArcSightBox(pixels,
+            Math.Max(Middle - travel, anchor.X - halfWindow), Math.Min(Middle + travel, anchor.X + halfWindow),
+            Math.Max(Middle - travel, anchor.Y - halfWindow), Math.Min(Middle + travel, anchor.Y + halfWindow), radius);
+
+    private static Point? FindArcSightBox(ReadOnlySpan<int> pixels, int minX, int maxX, int minY, int maxY, int radius)
     {
         Point? best = null;
         int bestScore = 0;
-        for (int y = Middle - travel; y <= Middle + travel; y++)
-        for (int x = Middle - travel; x <= Middle + travel; x++)
+        for (int y = minY; y <= maxY; y++)
+        for (int x = minX; x <= maxX; x++)
         {
             int i = y * Size + x;
             if (Contrast(pixels, i - radius, 1) < 40 || Contrast(pixels, i + radius, 1) < 40) continue;
@@ -445,27 +555,57 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
         return best;
     }
 
-    private static Point? FindSight(ReadOnlySpan<int> pixels, int travel, bool expandedRing = false)
+    private static Point? FindSight(ReadOnlySpan<int> pixels, int travel, bool expandedRing = false) =>
+        FindSightBox(pixels, Middle - travel, Middle + travel, Middle - travel, Middle + travel, expandedRing, minBars: 4);
+
+    private static Point? FindSightAround(ReadOnlySpan<int> pixels, Point anchor, int halfWindow, int travel,
+        bool expandedRing = false, int minBars = 4) =>
+        FindSightBox(pixels,
+            Math.Max(Middle - travel, anchor.X - halfWindow), Math.Min(Middle + travel, anchor.X + halfWindow),
+            Math.Max(Middle - travel, anchor.Y - halfWindow), Math.Min(Middle + travel, anchor.Y + halfWindow),
+            expandedRing, minBars);
+
+    private static Point? FindSightBox(ReadOnlySpan<int> pixels, int minX, int maxX, int minY, int maxY,
+        bool expandedRing, int minBars)
     {
         // Each cardinal bar is about 26 x 5 pixels. Find their shared center by contrast,
         // regardless of the manufacturer's idle HUD color or the scene behind it.
         var best = 0;
         Point? center = null;
-        for (int y = Middle - travel; y <= Middle + travel; y++)
-        for (int x = Middle - travel; x <= Middle + travel; x++)
+        for (int y = minY; y <= maxY; y++)
+        for (int x = minX; x <= maxX; x++)
         {
             var i = y * Size + x;
             var top = BarContrast(pixels, i - 52 * Size, 1);
-            if (top < 45) continue;
-            var bottom = BarContrast(pixels, i + 52 * Size, 1);
-            var left = BarContrast(pixels, i - 52, Size);
-            var right = BarContrast(pixels, i + 52, Size);
-            if (Math.Min(bottom, Math.Min(left, right)) < 45) continue;
-            var score = top + bottom + left + right;
-            if (score > best && HasRing(pixels, x, y, expandedRing))
+            if (minBars == 4)
             {
-                best = score;
-                center = new(x, y);
+                if (top < 45) continue;
+                var bottom = BarContrast(pixels, i + 52 * Size, 1);
+                var left = BarContrast(pixels, i - 52, Size);
+                var right = BarContrast(pixels, i + 52, Size);
+                if (Math.Min(bottom, Math.Min(left, right)) < 45) continue;
+                var score = top + bottom + left + right;
+                if (score > best && HasRing(pixels, x, y, expandedRing))
+                {
+                    best = score;
+                    center = new(x, y);
+                }
+            }
+            else
+            {
+                var bottom = BarContrast(pixels, i + 52 * Size, 1);
+                int hits = (top >= 45 ? 1 : 0) + (bottom >= 45 ? 1 : 0);
+                if (hits == 0) continue;
+                var left = BarContrast(pixels, i - 52, Size);
+                var right = BarContrast(pixels, i + 52, Size);
+                hits += (left >= 45 ? 1 : 0) + (right >= 45 ? 1 : 0);
+                if (hits < minBars) continue;
+                var score = Math.Max(0, top) + Math.Max(0, bottom) + Math.Max(0, left) + Math.Max(0, right);
+                if (score > best && HasRing(pixels, x, y, expandedRing, strict: true))
+                {
+                    best = score;
+                    center = new(x, y);
+                }
             }
         }
         return center;
@@ -525,7 +665,7 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
 
     // In a wide search, menu artwork or text can resemble four short bars. Confirm that
     // a thin circumference joins them, including when its idle color blends into scenery.
-    private static bool HasRing(ReadOnlySpan<int> pixels, int x, int y, bool expanded = false)
+    private static bool HasRing(ReadOnlySpan<int> pixels, int x, int y, bool expanded = false, bool strict = false)
     {
         var samples = expanded ? ExpandedSightSamples : RingSamples;
         double radius = expanded ? ExpandedSightRadius : RingRadius;
@@ -546,7 +686,7 @@ public sealed partial class TurretHud(TargetMarkerColor? selectedColor = null)
                 }
             }
         }
-        return hits >= samples.Length / 2;
+        return hits >= (strict ? samples.Length * 3 / 4 : samples.Length / 2);
     }
 
     private static bool IsRingGreen(ReadOnlySpan<int> frame, Viewport viewport, Point sight)

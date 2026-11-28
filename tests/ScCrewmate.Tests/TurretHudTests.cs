@@ -111,19 +111,23 @@ public class TurretHudTests
         var shifted = new int[original.Length];
         for (int y = 0; y < size - 4; y++)
             Array.Copy(original, y * size, shifted, (y + 4) * size + 8, size - 8);
-        var covered = (int[])shifted.Clone();
-        for (int i = 0; i < 380 * size; i++)
-        {
-            int r = (covered[i] >> 16) & 255, g = (covered[i] >> 8) & 255, b = covered[i] & 255;
-            if (r > g + 30 && r > b + 25) covered[i] = 0;
-        }
-
         var hud = new TurretHud();
         Assert.Equal(TargetCue.Brackets, hud.Read(original, size, size, start).Cue);
         var moving = hud.Read(shifted, size, size, start + step);
         Assert.Equal(TargetCue.Brackets, moving.Cue);
         var offset = moving.TargetOffset!.Value;
         Assert.Equal((offset.X + 8, offset.Y + 4), moving.AimOffset);
+        var sightCenter = moving.SightOffset!.Value;
+        int shipX = size / 2 + sightCenter.X + offset.X, shipY = size / 2 + sightCenter.Y + offset.Y;
+        var covered = (int[])shifted.Clone();
+        for (int i = 0; i < 380 * size; i++)
+        {
+            int r = (covered[i] >> 16) & 255, g = (covered[i] >> 8) & 255, b = covered[i] & 255;
+            if (r > g + 30 && r > b + 25) covered[i] = 0;
+            // Also occlude the inner green lock chevrons on the ship while leaving the outer green ring intact.
+            int dx = i % size - shipX, dy = i / size - shipY;
+            if (dx * dx + dy * dy <= 34 * 34 && g >= 140 && g - r >= 50 && g - Math.Max(r, b) >= 35) covered[i] = 0;
+        }
         var inferred = hud.Read(covered, size, size, start + 2 * step);
         Assert.Equal(TargetCue.Predicted, inferred.Cue);
         Assert.True(inferred.GreenRing);

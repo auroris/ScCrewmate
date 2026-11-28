@@ -34,12 +34,39 @@ internal sealed partial class ShipTargetBox
         }
         _labels.Clear();
         _corners.Clear();
-        for (int y = 0; y < height; y++)
+        if (color == TargetMarkerColor.Red)
         {
-            int row = (y / Cell + 1) * stride + 1;
-            for (int x = 0; x < width; x++)
-                // White corner strokes and the smaller range text fade gray where they cross the cyan sight.
-                if (TurretHud.IsTargetPixel(pixels[y * width + x], color, whiteMinimum: 110)) _counts[row + x / Cell]++;
+            for (int y = 0; y < height; y++)
+            {
+                int row = ((y >> 2) + 1) * stride + 1;
+                var scan = pixels.Slice(y * width, width);
+                for (int x = 0; x < width; x++)
+                {
+                    int p = scan[x];
+                    int r = (p >> 16) & 255;
+                    if (r <= 58) continue;
+                    int g = (p >> 8) & 255, b = p & 255;
+                    if (r > g + 30 && r > b + 25) _counts[row + (x >> 2)]++;
+                }
+            }
+        }
+        else
+        {
+            for (int y = 0; y < height; y++)
+            {
+                int row = ((y >> 2) + 1) * stride + 1;
+                var scan = pixels.Slice(y * width, width);
+                for (int x = 0; x < width; x++)
+                {
+                    int p = scan[x];
+                    int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+                    // White corner strokes and the smaller range text fade gray where they cross the cyan sight.
+                    int min = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                    if (min < 110) continue;
+                    int max = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    if (max - min <= 40) _counts[row + (x >> 2)]++;
+                }
+            }
         }
         for (int i = stride; i < length - stride; i++)
             if (_counts[i] > 0) CollectMark(i, stride);
@@ -52,7 +79,8 @@ internal sealed partial class ShipTargetBox
         return true;
     }
 
-    public Box? Find(ReadOnlySpan<int> pixels, int width, int height, TargetMarkerColor color)
+    public Box? Find(ReadOnlySpan<int> pixels, int width, int height, TargetMarkerColor color,
+        (int X, int Y, double Radius)? preferredLocality = null)
     {
         if (!CollectComponents(pixels, width, height, color)) return null;
         JoinLabelWords();
@@ -60,6 +88,8 @@ internal sealed partial class ShipTargetBox
 
         Box? found = null;
         Label name = default;
+        double bestPreferredDistSq = double.MaxValue;
+        bool hasPreferredMatch = false;
         foreach (var label in _labels)
         {
             // On a full widescreen capture the side instrument panels contain rows
@@ -80,6 +110,25 @@ internal sealed partial class ShipTargetBox
                 d => Math.Abs(d.X - label.X) <= 15 && Math.Abs(d.Y - label.Y) >= d.Length * 0.3 &&
                     Math.Abs(d.Y - label.Y) <= d.Length * 3 + 48, out var candidate)) return null;
             if (candidate is not { } box) continue;
+
+            if (preferredLocality is { } loc)
+            {
+                double dx = box.X - loc.X, dy = box.Y - loc.Y;
+                double d2 = dx * dx + dy * dy;
+                if (d2 <= loc.Radius * loc.Radius)
+                {
+                    if (d2 < bestPreferredDistSq)
+                    {
+                        bestPreferredDistSq = d2;
+                        found = box;
+                        name = label;
+                        hasPreferredMatch = true;
+                    }
+                    continue;
+                }
+                if (hasPreferredMatch) continue;
+            }
+
             if (found is { } old && DifferentCenters(old, box)) return null;
             found = box;
             name = label;
