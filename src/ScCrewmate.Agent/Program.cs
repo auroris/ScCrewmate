@@ -140,7 +140,8 @@ if (targetColor.HasValue) title += $"{Environment.NewLine}Selected marker color:
 var logFolder = RunLogFolder();
 var logPath = Path.Combine(logFolder, $"turret-{DateTime.UtcNow:yyyyMMdd-HHmmss-fffffff}Z-{trackingMode.ToString().ToLowerInvariant()}.csv");
 title += $"{Environment.NewLine}Turret log: {logPath}";
-await using var screenshots = new TrackingLossScreenshots(Path.ChangeExtension(logPath, null), detectorSummary, recordRaw);
+await using var screenshots = new TrackingLossScreenshots(Path.ChangeExtension(logPath, null), capture.TakeFrame,
+    PngScreenshot.Save, detectorSummary, recordRaw);
 local.ClipDumpRequested += () => screenshots.TriggerBurst();
 local.Features.ActiveChanged += (feature, active) =>
 {
@@ -184,6 +185,7 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
     using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(16));
     StreamWriter? logFile = null;
     TurretSolutionLog? log = null;
+    bool gunnerWasActive = false;
     try
     {
         try
@@ -200,12 +202,14 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
         {
             TurretSample sample;
             bool gunnerActive = local.Features.IsActive(local.Track) || local.Features.IsActive(local.Fire);
+            if (gunnerWasActive && !gunnerActive) screenshots.ResetTracking();
+            gunnerWasActive = gunnerActive;
             try
             {
                 local.Tick();
                 sample = controller.Update();
                 // Allow Right-Arrow burst capture even while the gunner is turned off.
-                if (sample.Sight.CapturedAt is null && screenshots.IsBurstActive && GameWindowVisible())
+                if (!gunnerActive && sample.Sight.CapturedAt is null && screenshots.IsBurstActive && GameWindowVisible())
                     sample = new TurretSample(capture.Read(), 0, 0, false);
             }
             catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -215,9 +219,11 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
                 continue;
             }
             // The controller skips Read when the modes are off or the game window is minimized/closed.
-            if (sample.Sight.CapturedAt is null && !screenshots.IsBurstActive &&
-                (!gunnerActive || !GameWindowVisible()))
+            if (sample.Sight.CapturedAt is null && ((!gunnerActive && !screenshots.IsBurstActive) || !GameWindowVisible()))
+            {
                 capture.Stop();
+                screenshots.ResetTracking();
+            }
             try
             {
                 var burstExtra = new BurstExtraInfo(
@@ -226,7 +232,7 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
                     turretKeys.RecentCycleReason,
                     turretKeys.IsSettlingAfterCycle);
                 long? frameNumber = log?.Record(sample);
-                await screenshots.RecordAsync(frameNumber, sample, capture, burstExtra);
+                screenshots.Record(frameNumber, sample, burstExtra);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {

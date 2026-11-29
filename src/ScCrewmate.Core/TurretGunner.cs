@@ -51,7 +51,11 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
             try { return UpdateTurret(); }
             catch
             {
-                keyboardControls?.Reset();
+                _sight = default;
+                _engagedByButton = false;
+                ResetTracking();
+                try { Apply(0, 0, false); }
+                finally { keyboardControls?.Reset(); }
                 throw;
             }
         }

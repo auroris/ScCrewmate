@@ -59,7 +59,9 @@ word "Moonlight", pass its title in `--autorun-windows`.
 
 With Star Citizen focused on the alt, press **Up Arrow** on foot to hold vJoy Y at full positive. Press Up Arrow again or press **W**, **A**, **S**, or **D** to center Y and stop autorun. These movement keys also cancel autorun while typing in chat. Bind the on-foot Joystick / HOTAS action **Move Forward / Backward** to Y. The binding helper can pulse the Y axis while assigning it.
 
-Press **Left Arrow** in the turret to enable tracking and green-ring firing together. A second press disables both and releases the stick and trigger. Switching to the gunner releases any walking hold. Up Arrow is ignored while the turret is active. Holding either arrow counts as one press. Switching away from the game releases walking. Both arrow keys pass through to the game.
+Autorun continues while Star Citizen is open, including when you switch windows or minimize the game. Closing the game releases the walking axis. The movement hotkeys require game focus.
+
+Press **Left Arrow** in the turret to enable tracking and green-ring firing together. A second press disables both and releases the stick and trigger. Switching to the gunner releases any walking hold. Up Arrow is ignored while the turret is active. Holding either arrow counts as one press. Both arrow keys pass through to the game.
 
 While the gunner is on, Agent taps the keyboard **5** key (target nearest hostile) after one second with no contact on the turret HUD. Automatic taps are at least five seconds apart, including after a brief reacquisition. A visible contact panel, target marker or green ring preserves the selection. An unreadable HUD or a sustained capture gap restarts the one-second observation.
 
@@ -77,7 +79,7 @@ The console retains the individual switches for testing.
 
 ## Autorun
 
-With `Up arrow toggles holding W` on, pressing up arrow in a game or Moonlight window holds
+On the main PC, with the remote's `Up arrow toggles holding W` enabled, pressing up arrow in a game or Moonlight window holds
 W, and the console shows `holding W`. The hold ends when you:
 
 - press up arrow again,
@@ -145,7 +147,7 @@ the ring stays green and for 150 ms after the first frame where it fades. It the
 the axes to neutral over 200 ms. A loss without recent green starts the 200 ms decay
 immediately. A fresh position cue resumes steering immediately. For visual testing,
 start the agent with `--controls vjoy --debug` to center the stick as soon as the last
-cue disappears. Losing game focus, pausing, or switching tracking off centers the axes
+cue disappears. Minimizing or closing the game, pausing, or switching tracking off centers the axes
 immediately in both modes.
 
 The agent reads the thin auto-aim ring on the four-bar sight, the sight with two
@@ -157,15 +159,17 @@ Bright green on the ring indicates a firing solution, including when the
 brackets are obscured. With auto-fire enabled (`1`), a green ring presses and holds
 joystick button 1. The button stays down through one missed capture after green.
 An idle or unreadable ring, or a second consecutive missed capture, releases it
-immediately. Switching away from the game releases the button and centers the stick.
+immediately. If a HUD read throws an error, Agent releases the trigger and centers the
+stick immediately. A fresh reading can resume steering and firing.
 `K` switches everything off.
 
 The HUD regression images cover three arrow directions, close and distant targets,
 cleared targets, rolled ship boxes, and nameplates obscured by the sight or gun-count display.
-The agent reads the focused game window through Windows Graphics Capture, the method OBS
+The agent reads the game window through Windows Graphics Capture, the method OBS
 labels “Windows 10 (1903 and up).” It crops the window to its client area, uses the newest
-available frame, and timestamps it with the compositor's capture time. A 1080p client is
-read at native resolution. Other client heights are scaled to 1080p for the HUD reader.
+available frame, and timestamps it with the compositor's capture time. Steering and firing
+continue when another window has focus as long as the game window is visible and unminimized.
+A 1080p client is read at native resolution. Other client heights are scaled to 1080p for the HUD reader.
 The separate [offline HUD detector experiment](tools/hud_detector/README.md) measures arrow
 and bracket recognition on the saved runs.
 
@@ -199,9 +203,17 @@ production. Logging works during steering-only runs.
 When the HUD goes from a position cue (brackets, nameplate prediction, or direction arrow)
 to no cue, the agent saves two full-game PNGs in a folder beside the CSV with the same
 base name. `frame-000468-tracked.png` and `frame-000469-lost.png`, for example, show
-the last tracked capture and the first missed capture. Look up those frame numbers in
+the last capture with a cue and the first captured image without one. A poll that
+receives no image preserves the last tracked capture. Turning off the gunner or
+stopping capture clears it. Look up those frame numbers in
 the CSV for their timestamps and stick positions. A continuous loss produces one pair,
 including when production is still holding its last turn.
+
+Normal runs, continuous raw recording (`--record-raw`), and Right Arrow clips use
+the same screenshot rules. If the PNG or continuous raw queue fills, Agent drops
+the incoming image and keeps polling. The per-frame diagnostic JSONL reports
+cumulative queue rejections in `dropped_pngs` and `dropped_raw_frames`.
+The `shot` field names a PNG only when its queue accepted it.
 
 ## Virtual joystick
 

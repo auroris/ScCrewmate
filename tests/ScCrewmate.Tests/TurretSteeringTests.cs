@@ -71,6 +71,28 @@ public class TurretSteeringTests
     }
 
     [Fact]
+    public void HudReadFailureReleasesAllTurretOutputsUntilAFreshReading()
+    {
+        var stick = new FakeJoystick();
+        bool fail = false;
+        var gunner = new TurretGunner(stick, () => fail ? throw new InvalidOperationException("capture failed") : _sight,
+            () => true);
+        gunner.SetModes(track: true, autoFire: true, attention: false);
+        Frame(gunner, 0, TargetCue.DirectionArrow, AimRing.Green, 0.5);
+        fail = true;
+        for (int i = 0; i < 3; i++)
+            Assert.Throws<InvalidOperationException>(() => gunner.Update());
+
+        Assert.Equal(["X=0.5", "Y=0.25", "button 1 down", "button 1 up", "X=0", "Y=0"], stick.Events);
+        Assert.Equal((TargetCue.None, false, false), gunner.Status);
+        fail = false;
+        _sight = default;
+        var miss = gunner.Update();
+        Assert.Equal((0d, 0d, false), (miss.StickX, miss.StickY, miss.Firing));
+        Assert.True(Frame(gunner, 100, TargetCue.DirectionArrow, AimRing.Green, 0.5).Firing);
+    }
+
+    [Fact]
     public void DebugCentersOnTheFirstMissingPositionCueEvenWithGreen()
     {
         var gunner = Start(TrackingMode.Debug);
