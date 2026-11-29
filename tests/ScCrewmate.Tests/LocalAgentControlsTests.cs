@@ -107,4 +107,54 @@ public sealed class LocalAgentControlsTests
         Assert.Equal(["Y=1", "Y=0", "Y=1", "Y=0", "Y=1", "Y=0"], _stick.Events);
         Assert.False(_local.Seat.InTurret);
     }
+
+    [Fact]
+    public void WalkContinuesWhileTaskedOutIgnoresUnfocusedWasdAndStopsWhenGameCloses()
+    {
+        var stick = new FakeJoystick();
+        bool focused = true, gameOpen = true;
+        var gunner = new TurretGunner(stick, () => _sight, () => gameOpen);
+        var local = new LocalAgentControls(stick, gunner, () => focused, keepRunning: () => gameOpen);
+
+        void Tap(int key)
+        {
+            local.OnKey(new(key, true));
+            local.OnKey(new(key, false));
+        }
+
+        // Start autorun while focused in Star Citizen.
+        Tap(VirtualKeys.Up);
+        Assert.True(local.Walk.Enabled);
+        Assert.Equal(["Y=1"], stick.Events);
+
+        // Task out to steer the other account: Walk stays active and unfocused WASD/Up/Left are ignored.
+        focused = false;
+        local.Tick();
+        Tap(VirtualKeys.W);
+        Tap(VirtualKeys.A);
+        Tap(VirtualKeys.S);
+        Tap(VirtualKeys.D);
+        Tap(VirtualKeys.Up);
+        Tap(VirtualKeys.Left);
+        local.Tick();
+        Assert.True(local.Walk.Enabled);
+        Assert.False(local.Seat.InTurret);
+        Assert.Equal(["Y=1"], stick.Events);
+
+        // Returning focus and tapping W cancels Walk cleanly.
+        focused = true;
+        Tap(VirtualKeys.W);
+        Assert.False(local.Walk.Enabled);
+        Assert.Equal(["Y=1", "Y=0"], stick.Events);
+
+        // Closing Star Citizen while tasked out automatically releases Walk.
+        Tap(VirtualKeys.Up);
+        focused = false;
+        local.Tick();
+        Assert.True(local.Walk.Enabled);
+        gameOpen = false;
+        local.Tick();
+        Assert.False(local.Walk.Enabled);
+        Assert.Equal(["Y=1", "Y=0", "Y=1", "Y=0"], stick.Events);
+    }
 }

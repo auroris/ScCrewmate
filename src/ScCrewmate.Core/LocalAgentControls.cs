@@ -15,13 +15,15 @@ public sealed class LocalAgentControls
     public event Action? ClipDumpRequested;
 
     private readonly Func<bool> _focused;
+    private readonly Func<bool> _keepRunning;
     private readonly Lock _sync = new();
     private bool _upDown, _leftDown, _rightDown, _walking, _stopped;
 
     public LocalAgentControls(IJoystickOutput joystick, TurretGunner gunner, Func<bool> focused,
-        TurretKeyboardControls? keyboardControls = null)
+        TurretKeyboardControls? keyboardControls = null, Func<bool>? keepRunning = null)
     {
         _focused = focused;
+        _keepRunning = keepRunning ?? focused;
         Features = new FeatureSet([Fire, Track, CycleUnreachable, Walk, DumpClip], Seat);
         Features.ActiveChanged += (_, _) => Apply();
         Seat.Changed += Apply;
@@ -30,7 +32,7 @@ public sealed class LocalAgentControls
         {
             lock (_sync)
             {
-                if (Walk.Enabled && (Seat.InTurret || _stopped || !_focused()))
+                if (Walk.Enabled && (Seat.InTurret || _stopped || !_keepRunning()))
                 {
                     Features.SetEnabled(Walk, false);
                     return;
@@ -58,7 +60,7 @@ public sealed class LocalAgentControls
         if (key.IsDown && key.VirtualKey is (VirtualKeys.W or VirtualKeys.A or VirtualKeys.S or VirtualKeys.D))
         {
             lock (_sync)
-                if (Walk.Enabled) Features.SetEnabled(Walk, false);
+                if (_focused() && Walk.Enabled) Features.SetEnabled(Walk, false);
             return;
         }
         if (key.VirtualKey is not (VirtualKeys.Up or VirtualKeys.Left or VirtualKeys.Right)) return;
@@ -98,7 +100,7 @@ public sealed class LocalAgentControls
     public void Tick()
     {
         lock (_sync)
-            if (Walk.Enabled && !_focused()) Features.SetEnabled(Walk, false);
+            if (Walk.Enabled && !_keepRunning()) Features.SetEnabled(Walk, false);
     }
 
     public void Stop()

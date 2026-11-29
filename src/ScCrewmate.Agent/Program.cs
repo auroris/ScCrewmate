@@ -106,15 +106,31 @@ if (bindMode)
 }
 
 var foreground = new ForegroundWindow();
+nint cachedGameHwnd = 0;
 bool GameFocused() => gameWindow.Matches(foreground.Title);
+bool GameWindowOpen()
+{
+    var hwnd = ForegroundWindow.FindWindow(gameWindow, cachedGameHwnd, excludeMinimized: false);
+    if (hwnd != 0) cachedGameHwnd = hwnd;
+    return hwnd != 0;
+}
+bool GameWindowVisible()
+{
+    var hwnd = ForegroundWindow.FindWindow(gameWindow, cachedGameHwnd, excludeMinimized: true);
+    if (hwnd != 0) cachedGameHwnd = hwnd;
+    return hwnd != 0;
+}
 using var capture = new TurretCapture(gameWindow, targetColor, neuralDetector, detectionMode);
 using var hook = new KeyboardHook(monitorControlActivity: true);
 var chat = new ChatTracker(foreground, gameWindow);
 hook.KeyChanged += chat.OnKey;
+// Synthetic keyboard taps (5/C) only fire when Star Citizen has focus and chat is closed.
 var turretKeys = new TurretKeyboardControls(new SendInputKeyboard(), hook.ReadControlActivity,
     () => GameFocused() && !chat.IsOpenInForeground);
-var gunner = new TurretGunner(joystick, capture.Read, GameFocused, trackingMode, turretKeys);
-var local = new LocalAgentControls(joystick, gunner, GameFocused, turretKeys);
+// vJoy turret steering/firing continues while Star Citizen is open and not minimized (even when tasked out).
+var gunner = new TurretGunner(joystick, capture.Read, GameWindowVisible, trackingMode, turretKeys);
+// Hotkeys require Star Citizen focus, while vJoy autorun stays active as long as the game window is open.
+var local = new LocalAgentControls(joystick, gunner, GameFocused, turretKeys, keepRunning: GameWindowOpen);
 hook.KeyChanged += local.OnKey;
 hook.HandlerFailed += error => Console.Error.WriteLine($"Local controls: {error.Message}");
 
@@ -189,7 +205,7 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
                 local.Tick();
                 sample = controller.Update();
                 // Allow Right-Arrow burst capture even while the gunner is turned off.
-                if (sample.Sight.CapturedAt is null && screenshots.IsBurstActive && GameFocused())
+                if (sample.Sight.CapturedAt is null && screenshots.IsBurstActive && GameWindowVisible())
                     sample = new TurretSample(capture.Read(), 0, 0, false);
             }
             catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -198,9 +214,9 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
                 local.Features.SetStatus(local.Fire, error.Message);
                 continue;
             }
-            // The controller skips Read when the modes are off or the game loses focus.
+            // The controller skips Read when the modes are off or the game window is minimized/closed.
             if (sample.Sight.CapturedAt is null && !screenshots.IsBurstActive &&
-                (!gunnerActive || !GameFocused()))
+                (!gunnerActive || !GameWindowVisible()))
                 capture.Stop();
             try
             {
@@ -263,6 +279,8 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
             };
             local.Features.SetStatus(local.CycleUnreachable, local.Features.IsActive(local.CycleUnreachable)
                 ? (paused ? "paused" : cycleStatus) : null);
+            local.Features.SetStatus(local.Walk, local.Walk.Enabled
+                ? (GameFocused() ? "walking" : "walking (background)") : null);
         }
     }
     catch (OperationCanceledException) when (stop.IsCancellationRequested) { }

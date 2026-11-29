@@ -37,8 +37,8 @@ public sealed class TurretCapture(
 
     public TurretSight Read()
     {
-        var window = ForegroundWindow.GetForegroundWindow();
-        if (!gameWindow.Matches(ForegroundWindow.TitleOf(window)) || IsIconic(window))
+        var window = ForegroundWindow.FindWindow(gameWindow, _window, excludeMinimized: true);
+        if (window == 0)
         {
             Stop();
             return default;
@@ -90,9 +90,10 @@ public sealed class TurretCapture(
             Stop();
             return default;
         }
-        if (ForegroundWindow.GetForegroundWindow() != window) return default;
+        if (!ForegroundWindow.MatchesWindow(window, gameWindow, excludeMinimized: true)) return default;
         var sight = _hud.Read(_pixels, _width, Height, capturedAt);
-        return ForegroundWindow.GetForegroundWindow() == window && Stopwatch.GetElapsedTime(capturedAt).TotalMilliseconds <= MaxFrameAgeMilliseconds
+        return ForegroundWindow.MatchesWindow(window, gameWindow, excludeMinimized: true) &&
+            Stopwatch.GetElapsedTime(capturedAt).TotalMilliseconds <= MaxFrameAgeMilliseconds
             ? sight with { CapturedAt = capturedAt } : default;
     }
 
@@ -193,7 +194,6 @@ public sealed class TurretCapture(
     [StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] private static extern bool GetClientRect(nint window, out Rect rect);
     [DllImport("user32.dll")] private static extern bool ClientToScreen(nint window, ref Point point);
-    [DllImport("user32.dll")] private static extern bool IsIconic(nint window);
     [DllImport("user32.dll")] private static extern nint SetThreadDpiAwarenessContext(nint value);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint window, int attribute, out Rect value, int bytes);
 }
