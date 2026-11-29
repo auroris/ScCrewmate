@@ -114,20 +114,28 @@ hook.KeyChanged += chat.OnKey;
 var turretKeys = new TurretKeyboardControls(new SendInputKeyboard(), hook.ReadControlActivity,
     () => GameFocused() && !chat.IsOpenInForeground);
 var gunner = new TurretGunner(joystick, capture.Read, GameFocused, trackingMode, turretKeys);
-var local = new LocalAgentControls(joystick, gunner, GameFocused);
+var local = new LocalAgentControls(joystick, gunner, GameFocused, turretKeys);
 hook.KeyChanged += local.OnKey;
 hook.HandlerFailed += error => Console.Error.WriteLine($"Local controls: {error.Message}");
 
-var title = $"ScCrewmate agent (alt PC), local vJoy controls{Environment.NewLine}Game keys: Up Arrow toggles walking, Left Arrow toggles the gunner.";
+var title = $"ScCrewmate agent (alt PC), local vJoy controls{Environment.NewLine}Game keys: Up Arrow toggles walking, WASD cancels walking, Left Arrow toggles the gunner, Right Arrow dumps 10s raw video + logs.";
 title += $"{Environment.NewLine}Detector: {detectorSummary}";
 if (targetColor.HasValue) title += $"{Environment.NewLine}Selected marker color: {targetColor}";
 var logFolder = RunLogFolder();
 var logPath = Path.Combine(logFolder, $"turret-{DateTime.UtcNow:yyyyMMdd-HHmmss-fffffff}Z-{trackingMode.ToString().ToLowerInvariant()}.csv");
 title += $"{Environment.NewLine}Turret log: {logPath}";
+await using var screenshots = new TrackingLossScreenshots(Path.ChangeExtension(logPath, null), detectorSummary, recordRaw);
+local.ClipDumpRequested += () => screenshots.TriggerBurst();
+local.Features.ActiveChanged += (feature, active) =>
+{
+    if (feature == local.DumpClip && !active)
+        screenshots.StopBurst();
+};
+local.Features.SetStatus(local.DumpClip, "ready (Right Arrow)");
 using var shutdown = new CancellationTokenSource();
 ConsoleCancelEventHandler stopOnInterrupt = (_, _) => local.Stop();
 Console.CancelKeyPress += stopOnInterrupt;
-var polling = Task.Run(() => ReadTurretAsync(gunner, shutdown.Token));
+var polling = Task.Run(() => ReadTurretAsync(gunner, screenshots, shutdown.Token));
 try
 {
     new FeatureConsole(title, local.Features, Console.Out, local.Seat).RunOnSystemConsole();
@@ -155,10 +163,9 @@ static string RunLogFolder()
     return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScCrewmate", "logs");
 }
 
-async Task ReadTurretAsync(TurretGunner controller, CancellationToken stop)
+async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots screenshots, CancellationToken stop)
 {
     using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(16));
-    await using var screenshots = new TrackingLossScreenshots(Path.ChangeExtension(logPath, null), detectorSummary, recordRaw);
     StreamWriter? logFile = null;
     TurretSolutionLog? log = null;
     try
@@ -176,10 +183,14 @@ async Task ReadTurretAsync(TurretGunner controller, CancellationToken stop)
         while (await timer.WaitForNextTickAsync(stop))
         {
             TurretSample sample;
+            bool gunnerActive = local.Features.IsActive(local.Track) || local.Features.IsActive(local.Fire);
             try
             {
                 local.Tick();
                 sample = controller.Update();
+                // Allow Right-Arrow burst capture even while the gunner is turned off.
+                if (sample.Sight.CapturedAt is null && screenshots.IsBurstActive && GameFocused())
+                    sample = new TurretSample(capture.Read(), 0, 0, false);
             }
             catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
             {
@@ -188,38 +199,70 @@ async Task ReadTurretAsync(TurretGunner controller, CancellationToken stop)
                 continue;
             }
             // The controller skips Read when the modes are off or the game loses focus.
-            if (sample.Sight.CapturedAt is null &&
-                (!(local.Features.IsActive(local.Track) || local.Features.IsActive(local.Fire)) ||
-                 !GameFocused()))
+            if (sample.Sight.CapturedAt is null && !screenshots.IsBurstActive &&
+                (!gunnerActive || !GameFocused()))
                 capture.Stop();
             try
             {
-                if (log is not null)
-                    await screenshots.RecordAsync(log.Record(sample), sample, capture);
+                var burstExtra = new BurstExtraInfo(
+                    gunnerActive,
+                    turretKeys.UnreachableCycleCount,
+                    turretKeys.RecentCycleReason,
+                    turretKeys.IsSettlingAfterCycle);
+                long? frameNumber = log?.Record(sample);
+                await screenshots.RecordAsync(frameNumber, sample, capture, burstExtra);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
                 Console.Error.WriteLine($"Cannot write turret log {logPath}: {error.Message}");
                 log = null;
             }
+            screenshots.PollBurstExpiration();
+            if (screenshots.IsBurstActive)
+            {
+                int secsLeft = Math.Max(1, (int)Math.Ceiling(screenshots.BurstRemaining.TotalSeconds));
+                local.Features.SetStatus(local.DumpClip, $"RECORDING clip-{screenshots.ActiveBurstClip:D2} ({secsLeft}s left)");
+            }
+            else
+            {
+                if (local.DumpClip.Enabled)
+                    local.Features.SetEnabled(local.DumpClip, false);
+                var dumpStatus = screenshots.IsBurstSaving
+                    ? $"SAVING clip-{screenshots.SavingBurstClip:D2} to disk..."
+                    : screenshots.CompletedBurstClips > 0
+                        ? $"saved {screenshots.CompletedBurstClips} clip(s) (last: {screenshots.LastBurstClipName})"
+                        : "ready (Right Arrow)";
+                local.Features.SetStatus(local.DumpClip, dumpStatus);
+            }
             var (cue, firing, paused) = controller.Status;
             var neuralTag = sample.Sight.NeuralDetection ? " [YOLO]" : "";
+            var limitTag = sample.Sight.SightLimitReached ? " [LIMIT]" : "";
             var tracking = cue switch
             {
-                TargetCue.DirectionArrow => $"following arrow{neuralTag}",
-                TargetCue.Brackets => $"tracking brackets{neuralTag}",
-                TargetCue.LockReticle => "tracking green lock",
-                TargetCue.Predicted => "following nameplate prediction",
+                TargetCue.DirectionArrow => $"following arrow{neuralTag}{limitTag}",
+                TargetCue.Brackets => $"tracking brackets{neuralTag}{limitTag}",
+                TargetCue.LockReticle => $"tracking green lock{limitTag}",
+                TargetCue.Predicted => $"following nameplate prediction{limitTag}",
                 _ => sample.Steering switch
                 {
-                    SteeringState.HoldingTurn => "holding last turn",
-                    SteeringState.Decaying => "easing to neutral",
-                    _ => "waiting for selected target",
+                    SteeringState.HoldingTurn => $"holding last turn{limitTag}",
+                    SteeringState.Decaying => $"easing to neutral{limitTag}",
+                    _ => sample.Sight.SightLimitReached ? "at traverse limit" : "waiting for selected target",
                 },
             };
             local.Features.SetStatus(local.Track, local.Features.IsActive(local.Track) ? (paused ? "paused" : tracking) : null);
             local.Features.SetStatus(local.Fire, local.Features.IsActive(local.Fire)
                 ? (paused ? "paused" : firing ? "FIRING" : "holding fire") : null);
+            var cycleStatus = turretKeys.RecentCycleReason switch
+            {
+                UnreachableReason.TraverseLimit => "cycling target (traverse limit)",
+                UnreachableReason.StuckSlew => "cycling target (stuck slew)",
+                _ when sample.Sight.SightLimitReached => "traverse limit detected",
+                _ when turretKeys.UnreachableCycleCount > 0 => $"watching ({turretKeys.UnreachableCycleCount} cycled)",
+                _ => "watching",
+            };
+            local.Features.SetStatus(local.CycleUnreachable, local.Features.IsActive(local.CycleUnreachable)
+                ? (paused ? "paused" : cycleStatus) : null);
         }
     }
     catch (OperationCanceledException) when (stop.IsCancellationRequested) { }

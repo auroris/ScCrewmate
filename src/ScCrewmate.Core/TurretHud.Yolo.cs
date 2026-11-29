@@ -87,7 +87,7 @@ public sealed partial class TurretHud
         bool recentCentralShip = sight.CapturedAt is { } nowTime && _lastBox is { } recentShip &&
             Stopwatch.GetElapsedTime(recentShip.Time, nowTime).TotalMilliseconds <= MaxPredictionAgeMs &&
             DistanceSquared(recentShip.Center, new Point(Middle, Middle)) <= 120 * 120;
-        bool redSightBars = HasRedSightBars(sightPixels, c);
+        bool redSightBars = sight.SightLimitReached;
         var nativeSightCenter = viewport.ToFrame(c);
         double redArrowRejectR2 = (82.0 * viewport.Scale) * (82.0 * viewport.Scale);
         double redBracketRejectR2 = (34.0 * viewport.Scale) * (34.0 * viewport.Scale);

@@ -70,7 +70,8 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         bool holdSteeringThroughMiss = mode == TrackingMode.Production && hadCapture && singleMiss && (_x != 0 || _y != 0);
         bool predicting = _followingBrackets && _sight.Cue == TargetCue.Predicted;
         bool hasPosition = _sight.HasTarget || predicting;
-        bool steer = !_paused && (_track || _engagedByButton);
+        bool settlingCycle = !_sight.GreenRing && (keyboardControls?.IsSettlingAfterCycle ?? false);
+        bool steer = !_paused && !settlingCycle && (_track || _engagedByButton);
         if (wasGreen && !_sight.GreenRing && _sight.CapturedAt.HasValue) _greenFadedAt = _sight.CapturedAt;
 
         double x = 0, y = 0;

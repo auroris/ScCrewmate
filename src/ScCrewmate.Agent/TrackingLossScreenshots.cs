@@ -37,6 +37,7 @@ internal sealed class TrackingLossScreenshots : IAsyncDisposable
     private readonly ConcurrentBag<int[]> _pool = [];
     private readonly Task[] _pngWorkers;
     private readonly Task _rawWorker;
+    private readonly BurstClipRecorder _burst;
     private readonly StreamWriter? _diagWriter;
 
     private SavedFrame? _lastTracked;
@@ -87,12 +88,39 @@ internal sealed class TrackingLossScreenshots : IAsyncDisposable
         {
             _rawWorker = Task.CompletedTask;
         }
+        _burst = new BurstClipRecorder(directory, detectorSummary);
     }
 
-    public ValueTask RecordAsync(long? number, TurretSample sample, TurretCapture capture)
+    public bool IsBurstActive => _burst.IsActive;
+    public int ActiveBurstClip => _burst.ActiveClipNumber;
+    public bool IsBurstSaving => _burst.IsSaving;
+    public int SavingBurstClip => _burst.SavingClipNumber;
+    public TimeSpan BurstRemaining => _burst.Remaining;
+    public int CompletedBurstClips => _burst.CompletedClips;
+    public string? LastBurstClipName => _burst.LastClipName;
+
+    public int TriggerBurst(TimeSpan? duration = null) => _burst.Trigger(duration);
+    public void StopBurst() => _burst.StopCurrent();
+    public void PollBurstExpiration() => _burst.PollExpiration();
+
+    public ValueTask RecordAsync(long? number, TurretSample sample, TurretCapture capture, BurstExtraInfo burstExtra = default)
     {
+        bool burstActive = _burst.IsActive;
+        if (!burstActive) _burst.PollExpiration();
+
         if (number is not { } index)
         {
+            if (burstActive && sample.Sight.CapturedAt.HasValue)
+            {
+                var (w, px) = capture.TakeFrame(RentBuffer());
+                if (w > 0 && px.Length >= w)
+                    _burst.TryRecordFrame(null, sample, w, px.Length / w, px, burstExtra, ReturnBuffer);
+                else
+                {
+                    ReturnBuffer(px);
+                    _burst.TryRecordFrame(null, sample, 0, 0, null, burstExtra);
+                }
+            }
             RecycleFrame(ref _lastTracked);
             _previousCue = TargetCue.None;
             _hasLastStick = false;
@@ -103,29 +131,37 @@ internal sealed class TrackingLossScreenshots : IAsyncDisposable
         long now = sight.CapturedAt ?? Stopwatch.GetTimestamp();
         if (sight.Ring != AimRing.Unseen) _everSawSight = true;
 
-        // Optional continuous raw .bgr capture (copies frame pixels before TakeFrame swaps buffers).
-        if (_rawQueue is not null && sight.CapturedAt is { } rawTime)
+        // Continuous raw .bgr capture (--record-raw) and/or on-demand 10s Right-Arrow burst clip.
+        if ((_rawQueue is not null || burstActive) && sight.CapturedAt is { } rawTime)
         {
             var (w, px) = capture.TakeFrame(RentBuffer());
             if (w > 0 && px.Length >= w)
             {
                 int h = px.Length / w;
-                // Keep a copy for PNG heuristics if needed; hand ownership of px to raw queue.
-                var clone = RentBuffer(px.Length);
-                if (clone is null || clone.Length != px.Length) clone = new int[px.Length];
-                Array.Copy(px, clone, px.Length);
-                if (!_rawQueue.Writer.TryWrite(new RawFrame(w, h, rawTime, clone)))
-                    ReturnBuffer(clone);
-                // Put px back via a lightweight wrapper below by reusing px directly in PNG capture!
+                if (_rawQueue is not null)
+                {
+                    var rawClone = CloneBuffer(px);
+                    if (!_rawQueue.Writer.TryWrite(new RawFrame(w, h, rawTime, rawClone)))
+                        ReturnBuffer(rawClone);
+                }
+                int clipNum = 0;
+                if (burstActive)
+                {
+                    var burstClone = CloneBuffer(px);
+                    clipNum = _burst.TryRecordFrame(index, sample, w, h, burstClone, burstExtra, ReturnBuffer);
+                }
+                // Reuse px directly in PNG heuristics (which always owns or returns px).
                 RecordPngTriggers(index, sample, now, px, w, out var savedLabel);
-                WriteDiagLine(index, sample, savedLabel);
+                WriteDiagLine(index, sample, savedLabel, clipNum);
                 return ValueTask.CompletedTask;
             }
             ReturnBuffer(px);
+            if (burstActive)
+                _burst.TryRecordFrame(index, sample, 0, 0, null, burstExtra);
         }
 
         string? label = DecideAndCapturePng(index, sample, capture, now);
-        WriteDiagLine(index, sample, label);
+        WriteDiagLine(index, sample, label, 0);
         return ValueTask.CompletedTask;
     }
 
@@ -271,7 +307,7 @@ internal sealed class TrackingLossScreenshots : IAsyncDisposable
         _hasLastStick = true;
     }
 
-    private void WriteDiagLine(long frame, TurretSample sample, string? savedLabel)
+    private void WriteDiagLine(long frame, TurretSample sample, string? savedLabel, int clipNum)
     {
         if (_diagWriter is null) return;
         try
@@ -279,7 +315,7 @@ internal sealed class TrackingLossScreenshots : IAsyncDisposable
             var s = sample.Sight;
             string? shotFile = savedLabel is not null ? $"frame-{frame:D6}-{savedLabel}.png" : null;
             _diagWriter.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"{{\"f\":{frame},\"ring\":\"{s.Ring}\",\"cue\":\"{s.Cue}\",\"neural\":{(s.NeuralDetection ? "true" : "false")},\"scale\":{s.SightScale:F1},\"sx\":{JsonInt(s.SightOffset?.X)},\"sy\":{JsonInt(s.SightOffset?.Y)},\"tx\":{JsonInt(s.TargetOffset?.X)},\"ty\":{JsonInt(s.TargetOffset?.Y)},\"ux\":{sample.StickX:F4},\"uy\":{sample.StickY:F4},\"fire\":{(sample.Firing ? "true" : "false")},\"steer\":\"{sample.Steering}\",\"shot\":{(shotFile is null ? "null" : $"\"{shotFile}\"")}}}"));
+                $"{{\"f\":{frame},\"ring\":\"{s.Ring}\",\"cue\":\"{s.Cue}\",\"neural\":{(s.NeuralDetection ? "true" : "false")},\"limit\":{(s.SightLimitReached ? "true" : "false")},\"scale\":{s.SightScale:F1},\"sx\":{JsonInt(s.SightOffset?.X)},\"sy\":{JsonInt(s.SightOffset?.Y)},\"tx\":{JsonInt(s.TargetOffset?.X)},\"ty\":{JsonInt(s.TargetOffset?.Y)},\"ux\":{sample.StickX:F4},\"uy\":{sample.StickY:F4},\"fire\":{(sample.Firing ? "true" : "false")},\"steer\":\"{sample.Steering}\",\"clip\":{(clipNum > 0 ? clipNum.ToString(CultureInfo.InvariantCulture) : "null")},\"shot\":{(shotFile is null ? "null" : $"\"{shotFile}\"")}}}"));
             if (++_diagWritten % 30 == 0 || shotFile is not null) _diagWriter.Flush();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -302,12 +338,15 @@ internal sealed class TrackingLossScreenshots : IAsyncDisposable
         }
     }
 
-    private void EnqueueClone(long index, int width, int[] source, string label)
+    private void EnqueueClone(long index, int width, int[] source, string label) =>
+        EnqueueOwned(new SavedFrame(index, width, CloneBuffer(source), label));
+
+    private int[] CloneBuffer(int[] source)
     {
         var copy = RentBuffer(source.Length);
         if (copy is null || copy.Length != source.Length) copy = new int[source.Length];
         Array.Copy(source, copy, source.Length);
-        EnqueueOwned(new SavedFrame(index, width, copy, label));
+        return copy;
     }
 
     private int[]? RentBuffer(int expectedLength = 0)
@@ -417,6 +456,7 @@ internal sealed class TrackingLossScreenshots : IAsyncDisposable
         _rawQueue?.Writer.TryComplete();
         await Task.WhenAll(_pngWorkers);
         await _rawWorker;
+        await _burst.DisposeAsync();
         if (_diagWriter is not null)
         {
             try

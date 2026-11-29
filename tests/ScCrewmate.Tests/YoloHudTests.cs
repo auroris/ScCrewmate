@@ -277,6 +277,11 @@ public sealed class YoloHudTests
         var s2 = hud.Read(frame, Width, Height, t0 + 3 * step);
         Assert.Equal(AimRing.Idle, s2.Ring);
         Assert.Equal(TargetCue.None, s2.Cue);
+        Assert.True(s2.SightLimitReached);
+
+        // Normal white crosshair does not trigger SightLimitReached.
+        var normalFrame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        Assert.False(new TurretHud(TargetMarkerColor.Red, mock, HudDetectionMode.RulesOnly).Read(normalFrame, Width, Height, t0).SightLimitReached);
 
         // Meanwhile, a REAL enemy ship high in the windshield at (900, 210) is NOT blocked and confirms cleanly!
         mock.NextSweepDetections = [new NeuralHudDetection(900, 210, TargetCue.Brackets, Confidence: 0.78, SizePx: 54)];

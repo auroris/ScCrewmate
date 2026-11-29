@@ -57,7 +57,7 @@ word "Moonlight", pass its title in `--autorun-windows`.
 
 ## Agent controls
 
-With Star Citizen focused on the alt, press **Up Arrow** on foot to hold vJoy Y at full positive. Press it again to center Y and stop walking. Bind the on-foot Joystick / HOTAS action **Move Forward / Backward** to Y. The binding helper can pulse the Y axis while assigning it.
+With Star Citizen focused on the alt, press **Up Arrow** on foot to hold vJoy Y at full positive. Press Up Arrow again or press **W**, **A**, **S**, or **D** to center Y and stop autorun. These movement keys also cancel autorun while typing in chat. Bind the on-foot Joystick / HOTAS action **Move Forward / Backward** to Y. The binding helper can pulse the Y axis while assigning it.
 
 Press **Left Arrow** in the turret to enable tracking and green-ring firing together. A second press disables both and releases the stick and trigger. Switching to the gunner releases any walking hold. Up Arrow is ignored while the turret is active. Holding either arrow counts as one press. Switching away from the game releases walking. Both arrow keys pass through to the game.
 

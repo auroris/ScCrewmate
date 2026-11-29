@@ -55,6 +55,27 @@ public sealed class LocalAgentControlsTests
         Assert.Equal("Y=1", _stick.Events.Last());
     }
 
+    [Theory]
+    [InlineData(VirtualKeys.W)]
+    [InlineData(VirtualKeys.A)]
+    [InlineData(VirtualKeys.S)]
+    [InlineData(VirtualKeys.D)]
+    public void MovementKeyDownCancelsWalkingUntilUpArrowIsPressedAgain(int movementKey)
+    {
+        Press(VirtualKeys.Up);
+        _local.OnKey(new(movementKey, false));
+        Assert.Equal(["Y=1"], _stick.Events);
+
+        _local.OnKey(new(movementKey, true));
+        Assert.False(_local.Walk.Enabled);
+        Assert.Equal(["Y=1", "Y=0"], _stick.Events);
+
+        _local.OnKey(new(movementKey, true));
+        _local.OnKey(new(movementKey, false));
+        Press(VirtualKeys.Up);
+        Assert.Equal(["Y=1", "Y=0", "Y=1"], _stick.Events);
+    }
+
     [Fact]
     public void FocusLossReleasesWalkAndHeldKeysCannotReengageOnReturn()
     {

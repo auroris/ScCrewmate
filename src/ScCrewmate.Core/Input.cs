@@ -14,7 +14,10 @@ public static class VirtualKeys
     public const int Escape = 0x1B;
     public const int Left = 0x25;
     public const int Up = 0x26;
+    public const int Right = 0x27;
     public const int D5 = 0x35;
+    public const int A = 0x41;
+    public const int D = 0x44;
     public const int S = 0x53;
     public const int T = 0x54;
     public const int W = 0x57;

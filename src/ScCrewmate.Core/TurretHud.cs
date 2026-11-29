@@ -16,6 +16,7 @@ public readonly record struct TurretSight(TargetCue Cue, double X, double Y, Aim
     public bool TemporalBox { get; init; }
     public bool PanelConfirmedBox { get; init; }
     public bool SelectedContactVisible { get; init; }
+    public bool SightLimitReached { get; init; }
     public bool NeuralDetection { get; init; }
     public double SightScale { get; init; } = 1;
     public TargetMarkerColor? MarkerColor { get; init; }
@@ -232,6 +233,7 @@ public sealed partial class TurretHud(
         {
             Ring = IsRingGreen(frame, viewport, c) ? AimRing.Green : AimRing.Idle,
             SelectedContactVisible = capturedAt.HasValue && SelectedContactPanel.Visible(frame, viewport.Width, viewport.Height),
+            SightLimitReached = HasRedSightBars(pixels, c),
             SightOffset = (c.X - Middle, c.Y - Middle),
             SightScale = viewport.Scale,
             CapturedAt = capturedAt,
@@ -457,7 +459,7 @@ public sealed partial class TurretHud(
             _markerPixels[i] = value;
             ink += value;
         }
-        bool redSightBars = color == TargetMarkerColor.Red && HasRedSightBars(pixels, c);
+        bool redSightBars = color == TargetMarkerColor.Red && sight.SightLimitReached;
         if (redSightBars)
         {
             // When the turret hits its mechanical/hull traversal limit, its 4 crosshair bars turn bright red/orange
