@@ -5,7 +5,7 @@ namespace ScCrewmate.Core;
 /// closes it, so the tracker watches those keys in the game windows. Each window title has
 /// its own state, which keeps the primary game and the Moonlight window apart.
 /// </summary>
-public sealed class ChatTracker(IForegroundWindow foreground, WindowMatcher windows)
+public sealed class ChatTracker(IForegroundWindow foreground, WindowMatcher windows, bool acceptInjectedKeys = false)
 {
     private readonly Lock _sync = new();
     private readonly HashSet<string> _open = new(StringComparer.OrdinalIgnoreCase);
@@ -29,7 +29,7 @@ public sealed class ChatTracker(IForegroundWindow foreground, WindowMatcher wind
 
     public void OnKey(KeyEvent key)
     {
-        if (key.IsInjected || key.VirtualKey is not (VirtualKeys.Enter or VirtualKeys.Escape))
+        if (key.VirtualKey is not (VirtualKeys.Enter or VirtualKeys.Escape) || (key.IsInjected && !acceptInjectedKeys))
         {
             return;
         }

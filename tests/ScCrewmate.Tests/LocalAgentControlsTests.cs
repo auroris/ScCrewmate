@@ -13,13 +13,14 @@ public sealed class LocalAgentControlsTests
     public LocalAgentControlsTests()
     {
         _gunner = new TurretGunner(_stick, () => _sight, () => _focused);
-        _local = new LocalAgentControls(_stick, _gunner, () => _focused);
+        var chat = new ChatTracker(new FakeForeground(), WindowMatcher.Parse("Star Citizen"), acceptInjectedKeys: true);
+        _local = new LocalAgentControls(_stick, _gunner, () => _focused, chat: chat);
     }
 
-    private void Press(int key)
+    private void Press(int key, bool injected = false)
     {
-        _local.OnKey(new(key, true));
-        _local.OnKey(new(key, false));
+        _local.OnKey(new(key, true, IsInjected: injected));
+        _local.OnKey(new(key, false, IsInjected: injected));
     }
 
     [Fact]
@@ -74,6 +75,32 @@ public sealed class LocalAgentControlsTests
         _local.OnKey(new(movementKey, false));
         Press(VirtualKeys.Up);
         Assert.Equal(["Y=1", "Y=0", "Y=1"], _stick.Events);
+    }
+
+    [Theory]
+    [InlineData(VirtualKeys.Enter, false)]
+    [InlineData(VirtualKeys.Escape, false)]
+    [InlineData(VirtualKeys.Enter, true)]
+    [InlineData(VirtualKeys.Escape, true)]
+    public void TypingKeepsWalkingUntilFirstMovementKeyAfterChatCloses(int closeKey, bool injected)
+    {
+        int[] movementKeys = [VirtualKeys.W, VirtualKeys.A, VirtualKeys.S, VirtualKeys.D];
+        foreach (var cancelKey in movementKeys)
+        {
+            _stick.Events.Clear();
+            Press(VirtualKeys.Up, injected);
+            Press(VirtualKeys.Enter, injected);
+            foreach (var letter in movementKeys) Press(letter, injected);
+            Press(closeKey, injected);
+
+            Assert.True(_local.Walk.Enabled);
+            Assert.Equal(["Y=1"], _stick.Events);
+
+            _local.OnKey(new(cancelKey, IsDown: true, IsInjected: injected));
+            Assert.False(_local.Walk.Enabled);
+            Assert.Equal(["Y=1", "Y=0"], _stick.Events);
+            _local.OnKey(new(cancelKey, IsDown: false, IsInjected: injected));
+        }
     }
 
     [Fact]

@@ -16,14 +16,16 @@ public sealed class LocalAgentControls
 
     private readonly Func<bool> _focused;
     private readonly Func<bool> _keepRunning;
+    private readonly ChatTracker? _chat;
     private readonly Lock _sync = new();
     private bool _upDown, _leftDown, _rightDown, _walking, _stopped;
 
     public LocalAgentControls(IJoystickOutput joystick, TurretGunner gunner, Func<bool> focused,
-        TurretKeyboardControls? keyboardControls = null, Func<bool>? keepRunning = null)
+        TurretKeyboardControls? keyboardControls = null, Func<bool>? keepRunning = null, ChatTracker? chat = null)
     {
         _focused = focused;
         _keepRunning = keepRunning ?? focused;
+        _chat = chat;
         Features = new FeatureSet([Fire, Track, CycleUnreachable, Walk, DumpClip], Seat);
         Features.ActiveChanged += (_, _) => Apply();
         Seat.Changed += Apply;
@@ -57,10 +59,11 @@ public sealed class LocalAgentControls
 
     public void OnKey(KeyEvent key)
     {
+        _chat?.OnKey(key);
         if (key.IsDown && key.VirtualKey is (VirtualKeys.W or VirtualKeys.A or VirtualKeys.S or VirtualKeys.D))
         {
             lock (_sync)
-                if (_focused() && Walk.Enabled) Features.SetEnabled(Walk, false);
+                if (Walk.Enabled && _focused() && _chat?.IsOpenInForeground != true) Features.SetEnabled(Walk, false);
             return;
         }
         if (key.VirtualKey is not (VirtualKeys.Up or VirtualKeys.Left or VirtualKeys.Right)) return;

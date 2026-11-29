@@ -57,7 +57,7 @@ word "Moonlight", pass its title in `--autorun-windows`.
 
 ## Agent controls
 
-With Star Citizen focused on the alt, press **Up Arrow** on foot to hold vJoy Y at full positive. Press Up Arrow again or press **W**, **A**, **S**, or **D** to center Y and stop autorun. These movement keys also cancel autorun while typing in chat. Bind the on-foot Joystick / HOTAS action **Move Forward / Backward** to Y. The binding helper can pulse the Y axis while assigning it.
+With Star Citizen focused on the alt, press **Up Arrow** on foot to hold vJoy Y at full positive. Press Up Arrow again or press **W**, **A**, **S**, or **D** during gameplay to center Y and stop autorun. While chat is open, typing those letters leaves Y held. After **Enter** sends the message or **Escape** dismisses it, the first movement key centers Y. Bind the on-foot Joystick / HOTAS action **Move Forward / Backward** to Y. The binding helper can pulse the Y axis while assigning it.
 
 Autorun continues while Star Citizen is open, including when you switch windows or minimize the game. Closing the game releases the walking axis. The movement hotkeys require game focus.
 

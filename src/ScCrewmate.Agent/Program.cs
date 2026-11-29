@@ -122,15 +122,15 @@ bool GameWindowVisible()
 }
 using var capture = new TurretCapture(gameWindow, targetColor, neuralDetector, detectionMode);
 using var hook = new KeyboardHook(monitorControlActivity: true);
-var chat = new ChatTracker(foreground, gameWindow);
-hook.KeyChanged += chat.OnKey;
+// Moonlight can deliver the operator's keystrokes as injected input on the alt PC.
+var chat = new ChatTracker(foreground, gameWindow, acceptInjectedKeys: true);
 // Synthetic keyboard taps (5/C) only fire when Star Citizen has focus and chat is closed.
 var turretKeys = new TurretKeyboardControls(new SendInputKeyboard(), hook.ReadControlActivity,
     () => GameFocused() && !chat.IsOpenInForeground);
 // vJoy turret steering/firing continues while Star Citizen is open and not minimized (even when tasked out).
 var gunner = new TurretGunner(joystick, capture.Read, GameWindowVisible, trackingMode, turretKeys);
 // Hotkeys require Star Citizen focus, while vJoy autorun stays active as long as the game window is open.
-var local = new LocalAgentControls(joystick, gunner, GameFocused, turretKeys, keepRunning: GameWindowOpen);
+var local = new LocalAgentControls(joystick, gunner, GameFocused, turretKeys, keepRunning: GameWindowOpen, chat: chat);
 hook.KeyChanged += local.OnKey;
 hook.HandlerFailed += error => Console.Error.WriteLine($"Local controls: {error.Message}");
 
