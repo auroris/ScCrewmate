@@ -229,6 +229,63 @@ public sealed class YoloHudTests
         Assert.True(s3.NeuralDetection);
     }
 
+    [Fact]
+    public void RedTraversalLimitCrosshairDoesNotSelfLockOnOwnBars()
+    {
+        var mock = new StubNeuralDetector();
+        var hud = new TurretHud(TargetMarkerColor.Red, mock, HudDetectionMode.YoloOnly);
+        // Synthetic frame with bright red/orange 45-degree rolled crosshair bars at bottom of sight travel (dx=0, dy=+145)
+        var frame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        Array.Clear(frame);
+        const int cx = Width / 2, cy = Height / 2 + 145;
+        int ringColor = unchecked((int)0xFF_90_A8_B8);
+        int redBar = unchecked((int)0xFF_F5_38_28);
+        for (int a = 0; a < 360; a++)
+        {
+            double rad = a * Math.PI / 180.0;
+            int x = cx + (int)Math.Round(57 * Math.Cos(rad));
+            int y = cy + (int)Math.Round(57 * Math.Sin(rad));
+            for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+                frame[(y + dy) * Width + (x + dx)] = ringColor;
+        }
+        // Draw 4 bright red bars rotated 45 degrees at radius 40..62
+        for (int q = 0; q < 4; q++)
+        {
+            double rad = (45 + q * 90) * Math.PI / 180.0;
+            double ux = Math.Cos(rad), uy = Math.Sin(rad);
+            double px = -uy, py = ux;
+            for (int r = 40; r <= 62; r++)
+            for (int w = -2; w <= 2; w++)
+            {
+                int x = cx + (int)Math.Round(r * ux + w * px);
+                int y = cy + (int)Math.Round(r * uy + w * py);
+                frame[y * Width + x] = redBar;
+            }
+        }
+
+        long t0 = 50_000_000, step = Stopwatch.Frequency / 30;
+        // Fake arrow right on the top red crosshair bar (960, 540+145-50 = 635) AND fake bracket right on crosshair center
+        mock.NextSweepDetections =
+        [
+            new NeuralHudDetection(cx, cy - 50, TargetCue.DirectionArrow, Confidence: 0.80, SizePx: 36),
+            new NeuralHudDetection(cx, cy, TargetCue.Brackets, Confidence: 0.85, SizePx: 64),
+        ];
+        mock.NextCropDetections = mock.NextSweepDetections;
+
+        Assert.Equal(TargetCue.None, hud.Read(frame, Width, Height, t0).Cue);
+        var s2 = hud.Read(frame, Width, Height, t0 + 3 * step);
+        Assert.Equal(AimRing.Idle, s2.Ring);
+        Assert.Equal(TargetCue.None, s2.Cue);
+
+        // Meanwhile, a REAL enemy ship high in the windshield at (900, 210) is NOT blocked and confirms cleanly!
+        mock.NextSweepDetections = [new NeuralHudDetection(900, 210, TargetCue.Brackets, Confidence: 0.78, SizePx: 54)];
+        mock.NextCropDetections = [new NeuralHudDetection(902, 212, TargetCue.Brackets, Confidence: 0.76, SizePx: 54)];
+        Assert.Equal(TargetCue.None, hud.Read(frame, Width, Height, t0 + 6 * step).Cue);
+        var acquired = hud.Read(frame, Width, Height, t0 + 7 * step);
+        Assert.Equal(TargetCue.Brackets, acquired.Cue);
+    }
+
     [Theory]
     [InlineData(TargetMarkerColor.Red, TargetMarkerColor.White, TargetCue.None)]
     [InlineData(TargetMarkerColor.White, TargetMarkerColor.Red, TargetCue.None)]

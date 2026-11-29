@@ -243,7 +243,7 @@ public sealed partial class TurretHud(
 
         if (neuralDetector is not null && detectionMode == HudDetectionMode.YoloOnly)
         {
-            candidate = ReadNeural(frame, viewport, c, sight, last, capturedAt);
+            candidate = ReadNeural(frame, viewport, pixels, c, sight, last, capturedAt);
             if (candidate is null && sight.GreenRing && capturedAt.HasValue &&
                 ReadGreenLock(frame, viewport, c, sight, last, capturedAt) is { } locked)
             {
@@ -281,7 +281,7 @@ public sealed partial class TurretHud(
             }
             // Hybrid fallback: when rule-based misses or withholds, invoke the native 512x512 moving-crop YOLO detector.
             if ((candidate is null || withheld) && neuralDetector is not null && detectionMode == HudDetectionMode.Hybrid &&
-                ReadNeural(frame, viewport, c, sight, last, capturedAt) is { } neuralHit)
+                ReadNeural(frame, viewport, pixels, c, sight, last, capturedAt) is { } neuralHit)
             {
                 candidate = neuralHit;
                 withheld = false;
@@ -457,6 +457,14 @@ public sealed partial class TurretHud(
             _markerPixels[i] = value;
             ink += value;
         }
+        bool redSightBars = color == TargetMarkerColor.Red && HasRedSightBars(pixels, c);
+        if (redSightBars)
+        {
+            // When the turret hits its mechanical/hull traversal limit, its 4 crosshair bars turn bright red/orange
+            // (upright or rolled 45 deg). Mask the bar annulus around sight center c so FindBrackets and FindArrow
+            // never mistake our own red crosshair bars for a downward bearing arrow or target brackets (self-lock).
+            ink -= MaskRedSightBarAnnulus(pixels, c);
+        }
         bool warmScene = color == TargetMarkerColor.Red && ink > pixels.Length / 16;
         (int X, int Y, double Radius)? shipLocality = null;
         if (capturedAt is { } locTime && _trackFilter.PredictLocality(locTime) is { } pred &&
@@ -539,12 +547,19 @@ public sealed partial class TurretHud(
             bearing = viewport.ToSight((int)Math.Round(arrowPred.PredictedX), (int)Math.Round(arrowPred.PredictedY));
         }
         var arrow = FindArrow(c, pixels, color, warmScene, bearing);
+        if (arrow is { } candidateArrow && redSightBars && DistanceSquared(candidateArrow, c) <= 82 * 82)
+            arrow = null;
         if (_trackedArrow.Current(color, capturedAt, viewport.Large) &&
             (arrow is null || !_trackedArrow.Near(arrow.Value, color, capturedAt, viewport.Large)) &&
-            _trackedArrow.Match(pixels) is { } matched)
+            _trackedArrow.Match(pixels) is { } matched &&
+            !(redSightBars && DistanceSquared(matched, c) <= 82 * 82))
             return FollowArrow(matched, sight) with { MatchedArrow = true };
         if (arrow is null && color == TargetMarkerColor.Red && contactPanel && _arrows.Count == 0)
+        {
             arrow = _trackedArrow.FindCompactRed(pixels);
+            if (arrow is { } compactArrow && redSightBars && DistanceSquared(compactArrow, c) <= 82 * 82)
+                arrow = null;
+        }
         if (arrow is { } found) return FollowArrow(found, sight);
         return null;
     }
@@ -713,7 +728,7 @@ public sealed partial class TurretHud(
 
     private static Point? FindRolledSight(ReadOnlySpan<int> pixels, int travel, bool allowExpanded) =>
         FindRolledSightBox(pixels, Middle - travel, Middle + travel, Middle - travel, Middle + travel,
-            step: 4, allowExpanded);
+            step: 3, allowExpanded);
 
     private static Point? FindRolledSightBox(ReadOnlySpan<int> pixels, int minX, int maxX, int minY, int maxY, int step, bool allowExpanded)
     {
@@ -898,6 +913,59 @@ public sealed partial class TurretHud(
                 return true;
         }
         return false;
+    }
+
+    private static bool HasRedSightBars(ReadOnlySpan<int> pixels, Point center)
+    {
+        // Detect bright red/orange turret limit crosshair bars at any roll angle (upright or 45-deg rotated).
+        // Require at least 3 of 4 symmetric 90-degree arms at radius 44..58 px to contain bright red/orange bar pixels.
+        int centerIndex = center.Y * Size + center.X;
+        for (int a = 0; a < RolledContrastBars.Length; a++)
+        {
+            var arms = RolledContrastBars[a];
+            int redArms = 0;
+            for (int arm = 0; arm < 4; arm++)
+            {
+                var bar = arms[arm];
+                int hits = 0;
+                if (IsRedSightBarPixel(pixels[centerIndex + bar.MidOffset])) hits++;
+                if (IsRedSightBarPixel(pixels[centerIndex + bar.InnerOffset])) hits++;
+                if (IsRedSightBarPixel(pixels[centerIndex + bar.OuterOffset])) hits++;
+                if (hits >= 2) redArms++;
+            }
+            if (redArms >= 3) return true;
+        }
+        return false;
+    }
+
+    private static bool IsRedSightBarPixel(int pixel)
+    {
+        var (r, g, b) = Channels(pixel);
+        return r >= 165 && r - g >= 55 && r - b >= 95;
+    }
+
+    private int MaskRedSightBarAnnulus(ReadOnlySpan<int> pixels, Point center)
+    {
+        int removed = 0;
+        int y0 = Math.Max(0, center.Y - 72), y1 = Math.Min(Size - 1, center.Y + 72);
+        int x0 = Math.Max(0, center.X - 72), x1 = Math.Min(Size - 1, center.X + 72);
+        for (int y = y0; y <= y1; y++)
+        {
+            int dy = y - center.Y, dy2 = dy * dy, row = y * Size;
+            for (int x = x0; x <= x1; x++)
+            {
+                int dx = x - center.X;
+                int d2 = dx * dx + dy2;
+                if (d2 < 32 * 32 || d2 > 72 * 72) continue;
+                int i = row + x;
+                if (_markerPixels[i] != 0 && IsRedSightBarPixel(pixels[i]))
+                {
+                    _markerPixels[i] = 0;
+                    removed++;
+                }
+            }
+        }
+        return removed;
     }
 
     private static (int R, int G, int B) Channels(int pixel) =>

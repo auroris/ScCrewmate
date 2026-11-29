@@ -4,18 +4,18 @@ namespace ScCrewmate.Core;
 
 public sealed partial class TurretHud
 {
-    // Calibrated on the validation split for native 1:1 512x512 YOLO11n:
+    // Calibrated on the validation split for native 1:1 512x512 YOLO11n v2:
     // higher bar for cold-start acquisition outside expected locality, lower bar inside predicted locality.
-    private const double NeuralBracketAcquireConfidence = 0.50;
-    private const double NeuralBracketContinueConfidence = 0.21;
-    private const double NeuralArrowAcquireConfidence = 0.12;
+    private const double NeuralBracketAcquireConfidence = 0.40;
+    private const double NeuralBracketContinueConfidence = 0.16;
+    private const double NeuralArrowAcquireConfidence = 0.20;
     private const double NeuralArrowContinueConfidence = 0.08;
     private const double FullSweepCooldownMs = 60.0;
 
     private long _lastFullSweepAt;
     private readonly List<TargetCandidate> _neuralCandidates = new(16);
 
-    private MarkerReading? ReadNeural(ReadOnlySpan<int> frame, Viewport viewport, Point c, TurretSight sight,
+    private MarkerReading? ReadNeural(ReadOnlySpan<int> frame, Viewport viewport, ReadOnlySpan<int> sightPixels, Point c, TurretSight sight,
         MarkerReading? last, long? capturedAt)
     {
         if (neuralDetector is null || detectionMode == HudDetectionMode.RulesOnly) return null;
@@ -29,21 +29,21 @@ public sealed partial class TurretHud
             var cropDets = neuralDetector.DetectCrop(frame, viewport.Width, viewport.Height, loc.PredictedX, loc.PredictedY);
             if (HasPlausibleNeuralMatch(cropDets, loc, sight.GreenRing))
             {
-                var cropHit = EvaluateNeuralDetections(frame, viewport, c, sight, last, cropDets, now, capturedAt.HasValue);
+                var cropHit = EvaluateNeuralDetections(frame, viewport, sightPixels, c, sight, last, cropDets, now, capturedAt.HasValue);
                 if (cropHit is not null) return cropHit;
             }
 
             // Moving crop missed: fall back immediately to full-screen native tile sweep before updating/clearing the track.
             _lastFullSweepAt = now;
             var sweepDets = neuralDetector.DetectFullScreen(frame, viewport.Width, viewport.Height);
-            return EvaluateNeuralDetections(frame, viewport, c, sight, last, sweepDets, now, capturedAt.HasValue);
+            return EvaluateNeuralDetections(frame, viewport, sightPixels, c, sight, last, sweepDets, now, capturedAt.HasValue);
         }
 
         // Cold start (no active track): throttle full-screen tile sweep to keep idle 60 Hz polling lightweight.
         if (!CanRunFullSweep(now)) return null;
         _lastFullSweepAt = now;
         var coldDets = neuralDetector.DetectFullScreen(frame, viewport.Width, viewport.Height);
-        return EvaluateNeuralDetections(frame, viewport, c, sight, last, coldDets, now, capturedAt.HasValue);
+        return EvaluateNeuralDetections(frame, viewport, sightPixels, c, sight, last, coldDets, now, capturedAt.HasValue);
     }
 
     private static bool HasPlausibleNeuralMatch(IReadOnlyList<NeuralHudDetection> detections, TrackLocality locality, bool greenRing)
@@ -69,6 +69,7 @@ public sealed partial class TurretHud
     private MarkerReading? EvaluateNeuralDetections(
         ReadOnlySpan<int> frame,
         Viewport viewport,
+        ReadOnlySpan<int> sightPixels,
         Point c,
         TurretSight sight,
         MarkerReading? last,
@@ -86,9 +87,22 @@ public sealed partial class TurretHud
         bool recentCentralShip = sight.CapturedAt is { } nowTime && _lastBox is { } recentShip &&
             Stopwatch.GetElapsedTime(recentShip.Time, nowTime).TotalMilliseconds <= MaxPredictionAgeMs &&
             DistanceSquared(recentShip.Center, new Point(Middle, Middle)) <= 120 * 120;
+        bool redSightBars = HasRedSightBars(sightPixels, c);
+        var nativeSightCenter = viewport.ToFrame(c);
+        double redArrowRejectR2 = (82.0 * viewport.Scale) * (82.0 * viewport.Scale);
+        double redBracketRejectR2 = (34.0 * viewport.Scale) * (34.0 * viewport.Scale);
 
         foreach (var d in detections)
         {
+            if (redSightBars)
+            {
+                double sdx = d.X - nativeSightCenter.X, sdy = d.Y - nativeSightCenter.Y;
+                double sd2 = sdx * sdx + sdy * sdy;
+                // Reject false bearing arrows sitting on our own red traversal-limit crosshair bars,
+                // and reject 45-deg red X crosshair bars mistaken for centered brackets while not green-locked.
+                if (d.Cue == TargetCue.DirectionArrow && sd2 <= redArrowRejectR2) continue;
+                if (d.Cue == TargetCue.Brackets && !sight.GreenRing && sd2 <= redBracketRejectR2) continue;
+            }
             if (d.Cue == TargetCue.DirectionArrow)
             {
                 if (sight.GreenRing || recentCentralShip) continue;
