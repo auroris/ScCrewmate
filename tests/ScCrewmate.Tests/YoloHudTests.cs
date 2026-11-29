@@ -191,6 +191,97 @@ public sealed class YoloHudTests
         Assert.Equal(TargetCue.None, s2.Cue);
     }
 
+    [Fact]
+    public void PinnedRedAcceptsThinRedBearingArrowBesideBrightTextAndHandsOffToStrongBrackets()
+    {
+        var mock = new StubNeuralDetector();
+        var hud = new TurretHud(TargetMarkerColor.Red, mock, HudDetectionMode.YoloOnly);
+        var frame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+
+        // Draw a tiny 1-px red bearing arrow (~12 red pixels) right beside bright white text pixels (like "1 - GUNS (ALL)")
+        const int ax = 966, ay = 661;
+        int red = unchecked((int)0xFF_DC_24_20);
+        int white = unchecked((int)0xFF_E6_E6_E6);
+        for (int i = 0; i < 6; i++)
+        {
+            frame[(ay + i) * Width + (ax - i)] = red;
+            frame[(ay + i) * Width + (ax + i)] = red;
+        }
+        for (int y = ay + 6; y <= ay + 12; y++)
+        for (int x = ax - 10; x <= ax + 10; x++)
+            frame[y * Width + x] = white;
+
+        long t0 = 40_000_000, step = Stopwatch.Frequency / 30;
+        mock.NextSweepDetections = [new NeuralHudDetection(ax, ay, TargetCue.DirectionArrow, Confidence: 0.25, SizePx: 32)];
+        mock.NextCropDetections = [new NeuralHudDetection(ax, ay + 2, TargetCue.DirectionArrow, Confidence: 0.24, SizePx: 32)];
+
+        // Frame 1 seeds tentative, Frame 2 confirms the thin red bearing arrow despite nearby white pixels!
+        Assert.Equal(TargetCue.None, hud.Read(frame, Width, Height, t0).Cue);
+        var s2 = hud.Read(frame, Width, Height, t0 + step);
+        Assert.Equal(TargetCue.DirectionArrow, s2.Cue);
+        Assert.True(s2.NeuralDetection);
+
+        // Frame 3: target ship enters the screen far to the left -> immediate handoff from DirectionArrow to strong Brackets!
+        mock.NextCropDetections = [];
+        mock.NextSweepDetections = [new NeuralHudDetection(544, 616, TargetCue.Brackets, Confidence: 0.78, SizePx: 54)];
+        var s3 = hud.Read(frame, Width, Height, t0 + 2 * step);
+        Assert.Equal(TargetCue.Brackets, s3.Cue);
+        Assert.True(s3.NeuralDetection);
+    }
+
+    [Theory]
+    [InlineData(TargetMarkerColor.Red, TargetMarkerColor.White, TargetCue.None)]
+    [InlineData(TargetMarkerColor.White, TargetMarkerColor.Red, TargetCue.None)]
+    [InlineData(TargetMarkerColor.Red, null, TargetCue.None)]
+    [InlineData(TargetMarkerColor.Red, TargetMarkerColor.Red, TargetCue.DirectionArrow)]
+    [InlineData(TargetMarkerColor.White, TargetMarkerColor.White, TargetCue.DirectionArrow)]
+    public void PinnedNeuralArrowRequiresItsOwnColor(TargetMarkerColor pinned, TargetMarkerColor? observed, TargetCue expected)
+    {
+        var frame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        var arrow = new NeuralHudDetection(1110, 540, TargetCue.DirectionArrow, 0.90, 28);
+        if (observed is { } color) PaintMarker(frame, arrow, color);
+
+        var sight = ReadRepeatedNeuralFrame(frame, pinned, arrow);
+
+        Assert.Equal(expected, sight.Cue);
+        if (expected == TargetCue.DirectionArrow) Assert.Equal(pinned, sight.MarkerColor);
+    }
+
+    [Theory]
+    [InlineData(TargetMarkerColor.White, true, TargetCue.DirectionArrow)]
+    [InlineData(TargetMarkerColor.White, false, TargetCue.DirectionArrow)]
+    [InlineData(TargetMarkerColor.Red, true, TargetCue.Brackets)]
+    [InlineData(TargetMarkerColor.Red, false, TargetCue.Brackets)]
+    public void OnlyEligibleStrongBracketsSuppressRedArrow(TargetMarkerColor boxColor, bool boxFirst, TargetCue expected)
+    {
+        var frame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        var arrow = new NeuralHudDetection(1110, 540, TargetCue.DirectionArrow, 0.90, 28);
+        var box = new NeuralHudDetection(1250, 370, TargetCue.Brackets, 0.80, 48);
+        PaintMarker(frame, arrow, TargetMarkerColor.Red);
+        PaintMarker(frame, box, boxColor);
+
+        var sight = ReadRepeatedNeuralFrame(frame, TargetMarkerColor.Red, boxFirst ? [box, arrow] : [arrow, box]);
+
+        Assert.Equal(expected, sight.Cue);
+        Assert.Equal(TargetMarkerColor.Red, sight.MarkerColor);
+        Assert.True(sight.NeuralDetection);
+    }
+
+    private static TurretSight ReadRepeatedNeuralFrame(int[] frame, TargetMarkerColor pinned, params NeuralHudDetection[] detections)
+    {
+        using var mock = new StubNeuralDetector { NextSweepDetections = detections, NextCropDetections = detections };
+        var hud = new TurretHud(pinned, mock, HudDetectionMode.YoloOnly);
+        _ = hud.Read(frame, Width, Height, Stopwatch.Frequency);
+        return hud.Read(frame, Width, Height, Stopwatch.Frequency + Stopwatch.Frequency / 10);
+    }
+
+    private static void PaintMarker(int[] frame, NeuralHudDetection detection, TargetMarkerColor color)
+    {
+        int pixel = color == TargetMarkerColor.Red ? 0xE02820 : 0xEAEAEA;
+        for (int y = (int)detection.Y - 5; y <= (int)detection.Y + 5; y++)
+            frame.AsSpan(y * Width + (int)detection.X - 5, 11).Fill(pixel);
+    }
+
     private static int[] BuildSyntheticFrame(bool sightGreen, (int X, int Y)? redShipAt)
     {
         var pixels = new int[Width * Height];

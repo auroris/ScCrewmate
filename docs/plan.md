@@ -9,10 +9,11 @@ work, and the order in which the features are built.
 |---|---|---|---|
 | Fire on a green auto-aim ring | Agent | Screen | Hold vJoy button 1 while the thin ring is bright green. |
 | Follow the selected target | Agent | Screen | Turn along the direction arrow, then steer toward the center of the target brackets. |
-| Recenter when there is no target | Agent | Screen | Hold C, the game's `Recenter Turret (Hold)` binding, until the view stops moving, detected by comparing frames, with a timeout. |
-| Repeat 5, T and Alt+T | Remote to agent | Keyboard | The remote watches for target nearest (5), target under cursor (T) and untarget (Alt+T) while the primary game has focus. The agent presses the same key. |
+| Recenter the idle turret | Agent | Keyboard, mouse and gunner output | Hold C for five seconds after each minute without operator input, steering or firing. |
+| Acquire nearest hostile | Agent | Screen | Tap 5 after one second without a selected contact, then retry at most once every five seconds. |
+| Walk forward | Agent | Local keyboard | Up Arrow toggles positive vJoy Y while on foot. |
 | Up-arrow autorun | Remote | Keyboard | Up arrow starts holding W in the focused window. A second press releases it. |
-| Attention button | Remote to agent | Mouse and screen | Mouse button 5 engages the selected target or pauses the gunner. A button engagement uses the same green-ring check. |
+| Toggle gunner | Agent | Local keyboard | Left Arrow enables or disables tracking and green-ring firing together. The operator selects the target in the game. |
 | Turret gate | Agent | Manual switch, later telemetry | Turret features act only while the alt sits in a turret. |
 | Position | Agent or remote | Screen | Read the coordinates from the debug overlay, or send `/showlocation` and read the clipboard. Confirm which works on the current build first. |
 | Store terminals | Remote | Screen | Recognise the item and price text on a terminal and store it in SQLite. |
@@ -55,11 +56,9 @@ limiter, `Turret E.S.P.`, and `VJoy - Show / Hide (Toggle)` for the HUD indicato
 
 ## Architecture
 
-The agent runs on the alt PC, where it captures the game window at full quality and sends
-input with the lowest delay. The remote runs on the main PC, where the keyboard is. The
-remote sends named targeting commands to the agent as UDP datagrams on port 47815, which sits
-below the ports Sunshine uses (47984 to 48010). Moonlight continues to show the alt PC's
-screen and carries no ScCrewmate traffic.
+The agent runs on the alt PC, where it listens for the two local arrow keys, captures the
+game window and feeds vJoy. Its network receiver is disabled. The optional remote runs
+on the main PC for keyboard autorun.
 
 Both programs build their feature list on `ScCrewmate.Core`. A feature implementation
 subscribes to `FeatureSet.ActiveChanged` and starts or stops its work when the event fires.
@@ -71,17 +70,13 @@ telemetry-backed gate replaces it when the service is reachable.
 ## Milestones
 
 1. **Console and feature switches.** Done: both programs list and toggle their features.
-2. **Input and link.** Done in code and unit tests: up-arrow autorun on the remote, the UDP
-   link from remote to agent, and the targeting-key repeat. Still to do: try them with the
-   game running on both PCs, and confirm the Moonlight window passes the up arrow and the
-   held W. The agent can also press targeting through vJoy buttons, and Windows reads the
-   vJoy device moving. Still to do: bind the vJoy controls in the game with the binding
-   helper and try targeting through them.
+2. **Local input.** Agent uses Up Arrow for walking and Left Arrow for the gunner.
+   Remote has its own keyboard autorun. The on-foot Y binding was confirmed in game.
 3. **Auto-fire.** Implemented with window capture and a bright-green circumference check.
    The supplied HUD screenshots exercise the firing decision.
 4. **Tracking and recenter.** A live steering-only trial followed a moving ship's direction
    arrow until its target brackets appeared. The turret sight shifts under stick input,
-   while the direction marker stays around screen center. Turret recentering remains planned.
+   while the direction marker stays around screen center. The idle timer now operates the C recenter binding.
 5. **Screen reading.** Store terminals, then position.
 6. **Telemetry.** Replace the manual turret switch and add alerts, once 5.0 is LIVE.
 

@@ -5,9 +5,58 @@ using System.Text.Json;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using ScCrewmate.Core;
+using ScCrewmate.Windows;
 
-bool includeCorners = args.Length == 4 && args[3] == "--corners";
-if (args.Length != 3 && !includeCorners) throw new ArgumentException("Supply archive, input JSONL, output JSONL and optionally --corners.");
+static int Usage()
+{
+    Console.Error.WriteLine("Usage: HudReplay <archive> <input.jsonl> <output.jsonl> [--detector hybrid|rules|yolo] [--model <path>] [--corners]");
+    return 2;
+}
+
+if (args.Length < 3) return Usage();
+bool includeCorners = false;
+HudDetectionMode? requestedMode = null;
+string? modelPath = null;
+for (int i = 3; i < args.Length; i++)
+{
+    switch (args[i])
+    {
+        case "--corners":
+            includeCorners = true;
+            break;
+        case "--detector" when i + 1 < args.Length:
+            requestedMode = args[++i] switch
+            {
+                "hybrid" => HudDetectionMode.Hybrid,
+                "rules" => HudDetectionMode.RulesOnly,
+                "yolo" => HudDetectionMode.YoloOnly,
+                _ => null,
+            };
+            if (!requestedMode.HasValue) return Usage();
+            break;
+        case "--model" when i + 1 < args.Length:
+            modelPath = args[++i];
+            break;
+        default:
+            return Usage();
+    }
+}
+
+var mode = requestedMode ?? (includeCorners ? HudDetectionMode.RulesOnly : HudDetectionMode.Hybrid);
+if (mode != HudDetectionMode.RulesOnly)
+{
+    modelPath ??= OnnxYoloHudDetector.FindDefaultModelPath();
+    if (!File.Exists(modelPath))
+    {
+        Console.Error.WriteLine($"Missing YOLO model ({modelPath ?? OnnxYoloHudDetector.DefaultModelFileName}). Supply --model <path> or use --detector rules.");
+        return 1;
+    }
+}
+else if (modelPath is not null) return Usage();
+
+using var detector = modelPath is null ? null : new OnnxYoloHudDetector(modelPath);
+string detectorMode = mode.ToString();
+Console.Error.WriteLine(detector is null ? detectorMode : $"{detectorMode} | {detector.ModelPath} | {detector.ProviderName}");
 const int width = 1920, height = 1080;
 var pixels = new int[width * height];
 var verifier = new ShipTargetBox();
@@ -50,7 +99,7 @@ foreach (var line in File.ReadLines(args[1]))
     }
     bool adjacent = previousRun == run && previousColor == color && request.Frame == previousFrame + 1 &&
         time > previousTime && Stopwatch.GetElapsedTime(previousTime, time).TotalMilliseconds <= 150;
-    if (!adjacent) hud = new TurretHud(color);
+    if (!adjacent) hud = new TurretHud(color, detector, mode);
     (previousRun, previousColor, previousFrame, previousTime) = (run, color, request.Frame, time);
     var sight = hud!.Read(pixels, width, height, time);
     var point = hud.MeasuredPoint(sight, width, height);
@@ -88,7 +137,7 @@ foreach (var line in File.ReadLines(args[1]))
         }
         output.WriteLine(JsonSerializer.Serialize(new
         {
-            request.Path, request.Frame, request.Color, Adjacent = adjacent,
+            request.Path, request.Frame, request.Color, Detector = detectorMode, sight.NeuralDetection, Adjacent = adjacent,
             TimeMs = time * (1000.0 / Stopwatch.Frequency), Ring = sight.Ring.ToString(),
             Cue = sight.Cue.ToString(), X = point?.X, Y = point?.Y, AnchorX = anchor.X, AnchorY = anchor.Y,
             Corners = modelCorners, Projected = projected
@@ -97,12 +146,13 @@ foreach (var line in File.ReadLines(args[1]))
     }
     output.WriteLine(JsonSerializer.Serialize(new
     {
-        request.Path, request.Frame, Adjacent = adjacent, Ring = sight.Ring.ToString(),
+        request.Path, request.Frame, request.Color, Detector = detectorMode, sight.NeuralDetection, Adjacent = adjacent, Ring = sight.Ring.ToString(),
         Scale = sight.Ring == AimRing.Unseen ? (double?)null : hud.ReplayScale,
         Cue = sight.Cue.ToString(), X = point?.X, Y = point?.Y,
         BoxX = left + box?.X, BoxY = top + box?.Y, sight.TemporalBox
     }));
 }
+return 0;
 
 internal sealed record Request(string Path, int Frame, string Color, double ElapsedMs, int ModelX, int ModelY);
 internal sealed record MotionSample(int X, int Y, long Tick);
@@ -124,12 +174,12 @@ namespace ScCrewmate.Core
 
     public sealed partial class TurretHud
     {
-        internal double ReplayScale => _largeSight ? LargeSightScale : 1;
+        internal double ReplayScale => _sightScale;
         internal (int X, int Y)? MeasuredPoint(TurretSight sight, int width, int height)
         {
             if (sight.Cue == TargetCue.DirectionArrow && _lastMarker is { } arrow)
             {
-                var p = new Viewport(width, height, _largeSight).ToFrame(arrow.Position);
+                var p = new Viewport(width, height, _sightScale).ToFrame(arrow.Position);
                 return (p.X, p.Y);
             }
             if (sight.Cue is TargetCue.Brackets or TargetCue.LockReticle && sight.TargetOffset is { } target && sight.SightOffset is { } center)

@@ -1,4 +1,3 @@
-using System.Net.Sockets;
 using ScCrewmate.Agent;
 using ScCrewmate.Core;
 using ScCrewmate.Windows;
@@ -6,12 +5,16 @@ using ScCrewmate.Windows;
 // The agent runs on the alt PC, beside the game client that sits in the turret.
 var bindMode = args.Contains("--bind");
 var trackingMode = args.Contains("--debug") ? TrackingMode.Debug : TrackingMode.Production;
-var options = new CommandLine([.. args.Where(arg => arg is not ("--bind" or "--debug"))]);
+var recordRaw = args.Contains("--record-raw");
+var options = new CommandLine([.. args.Where(arg => arg is not ("--bind" or "--debug" or "--record-raw"))]);
 var gameWindow = WindowMatcher.Parse(options.Get("game-window", "Star Citizen"));
-var port = options.Get("port", MirrorProtocol.DefaultPort);
-var controls = options.Get("controls", bindMode ? "vjoy" : "keyboard").ToLowerInvariant();
+if (options.Get("controls", "vjoy").ToLowerInvariant() != "vjoy")
+{
+    Console.Error.WriteLine("Local walking and turret controls require vJoy. Use --controls vjoy or omit the option.");
+    return 1;
+}
 TargetMarkerColor? targetColor = null;
-switch (options.Get("target-color", "auto").ToLowerInvariant())
+switch (options.Get("target-color", "red").ToLowerInvariant())
 {
     case "red": targetColor = TargetMarkerColor.Red; break;
     case "white": targetColor = TargetMarkerColor.White; break;
@@ -88,128 +91,54 @@ if (!bindMode && detectionMode != HudDetectionMode.RulesOnly)
 }
 using var neuralDetectorLifetime = neuralDetector;
 
-VJoyDevice? joystick = null;
-ITargetingOutput targeting;
-switch (controls)
+VJoyDevice joystick;
+try { joystick = new VJoyDevice((uint)options.Get("vjoy-device", 1)); }
+catch (InvalidOperationException error)
 {
-    case "keyboard":
-        targeting = new KeyboardTargeting(new SendInputKeyboard());
-        break;
-    case "vjoy":
-        try
-        {
-            joystick = new VJoyDevice((uint)options.Get("vjoy-device", 1));
-        }
-        catch (InvalidOperationException error)
-        {
-            Console.Error.WriteLine(error.Message);
-            return 1;
-        }
-
-        targeting = new JoystickTargeting(joystick);
-        break;
-    default:
-        Console.Error.WriteLine($"--controls takes 'keyboard' or 'vjoy', not '{controls}'.");
-        return 1;
+    Console.Error.WriteLine(error.Message);
+    return 1;
 }
-
 using var joystickLifetime = joystick;
-
 if (bindMode)
 {
-    if (joystick is null)
-    {
-        Console.Error.WriteLine("--bind works with --controls vjoy.");
-        return 1;
-    }
-
     await RunBindingHelperAsync(new BindingHelper(joystick, Console.Out));
     return 0;
 }
 
-var turret = new ManualSeatGate();
-var autoFire = new Feature("auto-fire", '1', "Fire while the auto-aim ring is green", requiresTurret: true, implemented: true);
-var track = new Feature("track", '2', "Follow the selected target", requiresTurret: true, implemented: true);
-var keyMirror = new Feature("key-mirror", '4', "Repeat 5, T and Alt+T from the main PC", requiresTurret: true, implemented: true);
-var attention = new Feature("attention", '6', "Attention button engages or stops the turret", requiresTurret: true, implemented: true);
-var features = new FeatureSet(
-[
-    autoFire,
-    track,
-    new Feature("recenter", '3', "Hold C to recenter when there is no target", requiresTurret: true),
-    keyMirror,
-    new Feature("position", '5', "Read position from the screen"),
-    attention,
-], turret);
-
 var foreground = new ForegroundWindow();
-var receiver = new KeyMirrorReceiver(targeting, foreground, gameWindow);
-
+bool GameFocused() => gameWindow.Matches(foreground.Title);
 using var capture = new TurretCapture(gameWindow, targetColor, neuralDetector, detectionMode);
-var gunner = joystick is null ? null : new TurretGunner(joystick, capture.Read, () => gameWindow.Matches(foreground.Title), trackingMode);
-if (gunner is null)
-{
-    features.SetStatus(autoFire, "needs --controls vjoy");
-    features.SetStatus(track, "needs --controls vjoy");
-    features.SetStatus(attention, "needs --controls vjoy");
-}
+using var hook = new KeyboardHook(monitorControlActivity: true);
+var chat = new ChatTracker(foreground, gameWindow);
+hook.KeyChanged += chat.OnKey;
+var turretKeys = new TurretKeyboardControls(new SendInputKeyboard(), hook.ReadControlActivity,
+    () => GameFocused() && !chat.IsOpenInForeground);
+var gunner = new TurretGunner(joystick, capture.Read, GameFocused, trackingMode, turretKeys);
+var local = new LocalAgentControls(joystick, gunner, GameFocused);
+hook.KeyChanged += local.OnKey;
+hook.HandlerFailed += error => Console.Error.WriteLine($"Local controls: {error.Message}");
 
-features.ActiveChanged += (feature, active) =>
-{
-    if (feature == keyMirror)
-    {
-        receiver.Active = active;
-    }
-    else if (feature == track || feature == autoFire || feature == attention)
-    {
-        try { gunner?.SetModes(features.IsActive(track), features.IsActive(autoFire), features.IsActive(attention)); }
-        catch (InvalidOperationException error) { features.SetStatus(feature, error.Message); }
-    }
-};
-
-var pressed = 0;
-var skipped = 0;
-MirrorListener? listener = null;
-try
-{
-    listener = new MirrorListener(port);
-    listener.Received += command =>
-    {
-        if (command == RemoteCommand.Attention)
-        {
-            OnAttention();
-        }
-        else
-        {
-            _ = PressAsync(command);
-        }
-    };
-    listener.Start();
-    features.SetStatus(keyMirror, $"listening on UDP port {listener.Port}");
-}
-catch (SocketException error)
-{
-    features.SetStatus(keyMirror, $"cannot listen on UDP port {port}: {error.Message}");
-}
-
-var title = $"ScCrewmate agent (alt PC), controls: {(joystick is null ? "keyboard" : "vJoy")}";
+var title = $"ScCrewmate agent (alt PC), local vJoy controls{Environment.NewLine}Game keys: Up Arrow toggles walking, Left Arrow toggles the gunner.";
 title += $"{Environment.NewLine}Detector: {detectorSummary}";
 if (targetColor.HasValue) title += $"{Environment.NewLine}Selected marker color: {targetColor}";
 var logFolder = RunLogFolder();
 var logPath = Path.Combine(logFolder, $"turret-{DateTime.UtcNow:yyyyMMdd-HHmmss-fffffff}Z-{trackingMode.ToString().ToLowerInvariant()}.csv");
-if (gunner is not null) title += $"{Environment.NewLine}Turret log: {logPath}";
+title += $"{Environment.NewLine}Turret log: {logPath}";
 using var shutdown = new CancellationTokenSource();
-var polling = gunner is null ? Task.CompletedTask : Task.Run(() => ReadTurretAsync(gunner, shutdown.Token));
+ConsoleCancelEventHandler stopOnInterrupt = (_, _) => local.Stop();
+Console.CancelKeyPress += stopOnInterrupt;
+var polling = Task.Run(() => ReadTurretAsync(gunner, shutdown.Token));
 try
 {
-    new FeatureConsole(title, features, Console.Out, turret).RunOnSystemConsole();
+    new FeatureConsole(title, local.Features, Console.Out, local.Seat).RunOnSystemConsole();
 }
 finally
 {
-    listener?.Dispose();
+    hook.KeyChanged -= local.OnKey;
+    Console.CancelKeyPress -= stopOnInterrupt;
     shutdown.Cancel();
-    try { await polling; }
-    finally { gunner?.SetModes(false, false, false); }
+    try { local.Stop(); }
+    finally { await polling; }
 }
 return 0;
 
@@ -229,7 +158,7 @@ static string RunLogFolder()
 async Task ReadTurretAsync(TurretGunner controller, CancellationToken stop)
 {
     using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(16));
-    await using var screenshots = new TrackingLossScreenshots(Path.ChangeExtension(logPath, null));
+    await using var screenshots = new TrackingLossScreenshots(Path.ChangeExtension(logPath, null), detectorSummary, recordRaw);
     StreamWriter? logFile = null;
     TurretSolutionLog? log = null;
     try
@@ -247,22 +176,26 @@ async Task ReadTurretAsync(TurretGunner controller, CancellationToken stop)
         while (await timer.WaitForNextTickAsync(stop))
         {
             TurretSample sample;
-            try { sample = controller.Update(); }
-            catch (InvalidOperationException error)
+            try
             {
-                features.SetStatus(track, error.Message);
-                features.SetStatus(autoFire, error.Message);
+                local.Tick();
+                sample = controller.Update();
+            }
+            catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                local.Features.SetStatus(local.Track, error.Message);
+                local.Features.SetStatus(local.Fire, error.Message);
                 continue;
             }
             // The controller skips Read when the modes are off or the game loses focus.
             if (sample.Sight.CapturedAt is null &&
-                (!(features.IsActive(track) || features.IsActive(autoFire) || features.IsActive(attention)) ||
-                 !gameWindow.Matches(foreground.Title)))
+                (!(local.Features.IsActive(local.Track) || local.Features.IsActive(local.Fire)) ||
+                 !GameFocused()))
                 capture.Stop();
             try
             {
                 if (log is not null)
-                    await screenshots.RecordAsync(log.Record(sample), sample.Sight.Cue, capture);
+                    await screenshots.RecordAsync(log.Record(sample), sample, capture);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
@@ -284,8 +217,8 @@ async Task ReadTurretAsync(TurretGunner controller, CancellationToken stop)
                     _ => "waiting for selected target",
                 },
             };
-            features.SetStatus(track, features.IsActive(track) ? (paused ? "paused" : tracking) : null);
-            features.SetStatus(autoFire, features.IsActive(autoFire)
+            local.Features.SetStatus(local.Track, local.Features.IsActive(local.Track) ? (paused ? "paused" : tracking) : null);
+            local.Features.SetStatus(local.Fire, local.Features.IsActive(local.Fire)
                 ? (paused ? "paused" : firing ? "FIRING" : "holding fire") : null);
         }
     }
@@ -294,52 +227,6 @@ async Task ReadTurretAsync(TurretGunner controller, CancellationToken stop)
     {
         try { controller.SetModes(false, false, false); }
         finally { logFile?.Dispose(); }
-    }
-}
-
-void OnAttention()
-{
-    if (gunner is null)
-    {
-        return;
-    }
-
-    try
-    {
-        var note = gunner.Attention() switch
-        {
-            AttentionResult.Engaged => "engaged, firing requires green ring",
-            AttentionResult.Stopped => "paused",
-            AttentionResult.NoTarget => "pressed, no target",
-            AttentionResult.GameNotFocused => "pressed, game window not focused",
-            _ => "pressed while off",
-        };
-        features.SetStatus(attention, note);
-    }
-    catch (Exception error)
-    {
-        features.SetStatus(attention, $"failed: {error.Message}");
-    }
-}
-
-async Task PressAsync(RemoteCommand command)
-{
-    try
-    {
-        if (await receiver.HandleAsync(command))
-        {
-            Interlocked.Increment(ref pressed);
-        }
-        else
-        {
-            Interlocked.Increment(ref skipped);
-        }
-
-        features.SetStatus(keyMirror, $"pressed {pressed}, skipped {skipped}, last {MirrorProtocol.Name(command)}");
-    }
-    catch (Exception error)
-    {
-        features.SetStatus(keyMirror, $"failed: {error.Message}");
     }
 }
 

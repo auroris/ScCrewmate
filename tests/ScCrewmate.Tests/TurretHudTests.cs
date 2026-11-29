@@ -493,7 +493,9 @@ public class TurretHudTests
         Assert.NotEqual(TargetCue.Brackets, Read(world, 9).Cue);
         var cleared = LoadCrop("cleared", width, height);
         AddSelectedContactPanel(cleared, width);
-        Assert.Equal(TargetCue.None, Read(cleared, 10).Cue);
+        var panelOnly = Read(cleared, 10);
+        Assert.Equal(TargetCue.None, panelOnly.Cue);
+        Assert.True(panelOnly.SelectedContactVisible);
         Assert.Equal(TargetCue.None, Read(cleared, 11).Cue);
     }
 

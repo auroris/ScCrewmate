@@ -11,5 +11,9 @@
     <Compile Include="../../../src/ScCrewmate.Core/SelectedContactPanel.cs" Link="Core/SelectedContactPanel.cs" />
     <Compile Include="../../../src/ScCrewmate.Core/TargetTrackFilter.cs" Link="Core/TargetTrackFilter.cs" />
     <Compile Include="../../../src/ScCrewmate.Core/INeuralHudDetector.cs" Link="Core/INeuralHudDetector.cs" />
+    <Compile Include="../../../src/ScCrewmate.Windows/OnnxYoloHudDetector.cs" Link="Windows/OnnxYoloHudDetector.cs" />
+    <Using Include="System.IO" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" />
+    <Content Include="../../../src/ScCrewmate.Agent/models/*.onnx" Link="models/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

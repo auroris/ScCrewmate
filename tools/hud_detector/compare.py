@@ -112,7 +112,7 @@ def observations(archive, directory, labels, phase):
                 + "\n"
             )
     subprocess.run(
-        ["dotnet", str(REPLAY), str(archive.resolve()), str(request.resolve()), str(response.resolve())],
+        ["dotnet", str(REPLAY), str(archive.resolve()), str(request.resolve()), str(response.resolve()), "--detector", "rules"],
         check=True,
     )
     with response.open() as stream:

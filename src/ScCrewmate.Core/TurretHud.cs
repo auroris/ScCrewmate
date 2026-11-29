@@ -15,6 +15,7 @@ public readonly record struct TurretSight(TargetCue Cue, double X, double Y, Aim
     public bool MatchedPreviousBox { get; init; }
     public bool TemporalBox { get; init; }
     public bool PanelConfirmedBox { get; init; }
+    public bool SelectedContactVisible { get; init; }
     public bool NeuralDetection { get; init; }
     public double SightScale { get; init; } = 1;
     public TargetMarkerColor? MarkerColor { get; init; }
@@ -37,9 +38,10 @@ public sealed partial class TurretHud(
     private const int ExpandedLargeRingRadius = 98;
     private const double ExpandedSightRadius = ExpandedLargeRingRadius / LargeSightScale;
     private const double MaxPredictionAgeMs = 150;
+    private static readonly double[] SightScales = [1.0, 1.6, 1.85, 2.1];
     private readonly byte[] _markerPixels = new byte[Size * Size];
     private readonly int[] _centerPixels = new int[Size * Size];
-    private bool _largeSight;
+    private double _sightScale = 1.0;
     private readonly ShipTargetBox _shipBox = new();
     private readonly ShipTargetBox.CornerContinuation _cornerContinuation = new();
     private readonly GreenLockReticle _greenLock = new();
@@ -54,9 +56,9 @@ public sealed partial class TurretHud(
     private readonly ArrowAppearance _trackedArrow = new();
 
     private readonly record struct Point(int X, int Y);
-    private readonly record struct Viewport(int Width, int Height, bool Large)
+    private readonly record struct Viewport(int Width, int Height, double Scale)
     {
-        public double Scale => Large ? LargeSightScale : 1;
+        public bool Large => Scale > 1.01;
         public Point ToSight(int x, int y) => new(Middle + (int)Math.Round((x - Width / 2) / Scale),
             Middle + (int)Math.Round((y - Height / 2) / Scale));
         public Point ToFrame(Point point) => new(Width / 2 + (int)Math.Round((point.X - Middle) * Scale),
@@ -69,21 +71,30 @@ public sealed partial class TurretHud(
     private long _lastPositionTime;
     private TargetMarkerColor? _lastColor;
     private MarkerReading? _pendingMarker, _lastMarker;
-    private (Point Center, bool Large, long Time)? _lastSight;
+    private (Point Center, double Scale, long Time)? _lastSight;
     private static readonly Point[] RingSamples = MakeRingSamples(RingRadius);
-    private static readonly Point[] LargeRingSamples = MakeRingSamples(RingRadius * LargeSightScale);
-    private static readonly Point[] ExpandedLargeRingSamples = MakeRingSamples(ExpandedLargeRingRadius);
     private static readonly Point[] ExpandedSightSamples = MakeRingSamples(ExpandedSightRadius);
+    private static readonly Dictionary<double, (Point[] Normal, Point[] Expanded)> ScaledRingSamples =
+        SightScales.ToDictionary(
+            s => s,
+            s => (MakeRingSamples(RingRadius * s), MakeRingSamples(ExpandedSightRadius * s)));
     private static Point[] MakeRingSamples(double radius) => Enumerable.Range(0, 32)
         .Where(i => i % 8 != 0) // The four crosshair bars cover the circumference here.
         .Select(i => new Point((int)Math.Round(radius * Math.Cos(i * Math.Tau / 32)),
                                (int)Math.Round(radius * Math.Sin(i * Math.Tau / 32))))
         .ToArray();
-    private static readonly Point[][] RolledBars = Enumerable.Range(0, 45).Select(angle =>
-        (from quarter in Enumerable.Range(0, 4)
-         let radians = (angle * 2 + quarter * 90) * Math.PI / 180
-         from radius in new[] { 45, 52, 59 }
-         select new Point((int)Math.Round(radius * Math.Cos(radians)), (int)Math.Round(radius * Math.Sin(radians)))).ToArray()
+    private readonly record struct RolledArm(int MidOffset, int InnerOffset, int OuterOffset, int PerpOffset);
+    private static readonly RolledArm[][] RolledContrastBars = Enumerable.Range(0, 45).Select(angle =>
+        Enumerable.Range(0, 4).Select(quarter =>
+        {
+            double rad = (angle * 2 + quarter * 90) * Math.PI / 180.0;
+            double cos = Math.Cos(rad), sin = Math.Sin(rad);
+            int mx = (int)Math.Round(51 * cos), my = (int)Math.Round(51 * sin);
+            int ix = (int)Math.Round(44 * cos), iy = (int)Math.Round(44 * sin);
+            int ox = (int)Math.Round(58 * cos), oy = (int)Math.Round(58 * sin);
+            int px = (int)Math.Round(-6 * sin), py = (int)Math.Round(6 * cos);
+            return new RolledArm(my * Size + mx, iy * Size + ix, oy * Size + ox, py * Size + px);
+        }).ToArray()
     ).ToArray();
 
     public TurretSight Read(ReadOnlySpan<int> pixels) => Read(pixels, Size, Size);
@@ -92,32 +103,59 @@ public sealed partial class TurretHud(
     {
         if (width < Size || height < Size || frame.Length != (long)width * height)
             throw new ArgumentException("The HUD frame must contain the complete central sight.", nameof(frame));
-        var sight = ReadAtScale(frame, width, height, capturedAt, _largeSight);
+        var sight = ReadAtScale(frame, width, height, capturedAt, _sightScale);
         if (sight.Ring != AimRing.Unseen) return sight;
-        sight = ReadAtScale(frame, width, height, capturedAt, !_largeSight);
-        if (sight.Ring != AimRing.Unseen) _largeSight = !_largeSight;
-        return sight;
+        // Dynamic FOV / zoom turrets smoothly expand the sight ring between 1.0x and ~2.1x; try nearest scales first.
+        foreach (var candidateScale in SightScales)
+        {
+            if (Math.Abs(candidateScale - _sightScale) < 0.01) continue;
+            sight = ReadAtScale(frame, width, height, capturedAt, candidateScale);
+            if (sight.Ring != AimRing.Unseen)
+            {
+                _sightScale = candidateScale;
+                return sight;
+            }
+        }
+        return default;
     }
 
-    private TurretSight ReadAtScale(ReadOnlySpan<int> frame, int width, int height, long? capturedAt, bool large)
+    private TurretSight ReadAtScale(ReadOnlySpan<int> frame, int width, int height, long? capturedAt, double scale)
     {
-        // The Starfarer's 91 px ring, bars and direction pointer are 8/5 the size
-        // of the 57 px sight. Only the central sight needs resampling. The ship
-        // name, range text and four corners remain in the original capture.
-        int w = large ? width * 5 / 8 : width, h = large ? height * 5 / 8 : height;
+        // Enlarged/zoomed turrets scale the sight ring, bars and direction pointer proportionally while
+        // the ship name, range text and four corners remain in the original capture.
+        bool scaled = scale > 1.01;
+        int w = scaled ? (int)Math.Floor(width / scale) : width;
+        int h = scaled ? (int)Math.Floor(height / scale) : height;
         if (w < Size || h < Size) return default;
         int left = (w - Size) / 2, top = (h - Size) / 2;
         ReadOnlySpan<int> pixels = frame;
-        if (large)
+        if (scaled)
         {
             Span<int> sourceX = stackalloc int[Size];
-            for (int x = 0; x < Size; x++) sourceX[x] = ((left + x) * 8 + 4) / 5;
-            for (int y = 0; y < Size; y++)
+            bool exactEightFifths = Math.Abs(scale - LargeSightScale) < 0.01;
+            if (exactEightFifths)
             {
-                int row = ((top + y) * 8 + 4) / 5 * width;
-                int dest = y * Size;
+                for (int x = 0; x < Size; x++) sourceX[x] = ((left + x) * 8 + 4) / 5;
+                for (int y = 0; y < Size; y++)
+                {
+                    int row = ((top + y) * 8 + 4) / 5 * width;
+                    int dest = y * Size;
+                    for (int x = 0; x < Size; x++)
+                        _centerPixels[dest + x] = frame[row + sourceX[x]];
+                }
+            }
+            else
+            {
                 for (int x = 0; x < Size; x++)
-                    _centerPixels[dest + x] = frame[row + sourceX[x]];
+                    sourceX[x] = Math.Clamp((int)Math.Round((left + x) * scale), 0, width - 1);
+                for (int y = 0; y < Size; y++)
+                {
+                    int sy = Math.Clamp((int)Math.Round((top + y) * scale), 0, height - 1);
+                    int row = sy * width;
+                    int dest = y * Size;
+                    for (int x = 0; x < Size; x++)
+                        _centerPixels[dest + x] = frame[row + sourceX[x]];
+                }
             }
             pixels = _centerPixels;
         }
@@ -127,15 +165,15 @@ public sealed partial class TurretHud(
                 frame.Slice((top + y) * width + left, Size).CopyTo(_centerPixels.AsSpan(y * Size, Size));
             pixels = _centerPixels;
         }
-        var sight = ReadNormalized(frame, new(width, height, large), pixels, capturedAt);
-        if (!large) return sight;
+        var sight = ReadNormalized(frame, new(width, height, scale), pixels, capturedAt);
+        if (!scaled) return sight;
         // CSV positions stay in the original 1080p screenshot's pixel coordinates.
-        return sight with { SightOffset = ToCapturePixels(sight.SightOffset),
-            TargetOffset = ToCapturePixels(sight.TargetOffset), AimOffset = ToCapturePixels(sight.AimOffset) };
+        return sight with { SightOffset = ToCapturePixels(sight.SightOffset, scale),
+            TargetOffset = ToCapturePixels(sight.TargetOffset, scale), AimOffset = ToCapturePixels(sight.AimOffset, scale) };
     }
 
-    private static (int X, int Y)? ToCapturePixels((int X, int Y)? point) => point is { } p
-        ? ((int)Math.Round(p.X * LargeSightScale), (int)Math.Round(p.Y * LargeSightScale)) : null;
+    private static (int X, int Y)? ToCapturePixels((int X, int Y)? point, double scale) => point is { } p
+        ? ((int)Math.Round(p.X * scale), (int)Math.Round(p.Y * scale)) : null;
 
     private TurretSight ReadNormalized(ReadOnlySpan<int> frame, Viewport viewport, ReadOnlySpan<int> pixels, long? capturedAt)
     {
@@ -144,7 +182,7 @@ public sealed partial class TurretHud(
         // arrow continues to orbit the center of the viewport.
         const int travel = Middle - 70;
         int arcRadius = viewport.Large ? 47 : 50;
-        Point? priorSight = _lastSight is { } trackedSight && trackedSight.Large == viewport.Large &&
+        Point? priorSight = _lastSight is { } trackedSight && Math.Abs(trackedSight.Scale - viewport.Scale) < 0.01 &&
             capturedAt.HasValue && Recent(trackedSight.Time, capturedAt) ? trackedSight.Center : null;
 
         Point? center = null;
@@ -154,37 +192,46 @@ public sealed partial class TurretHud(
                 ?? (viewport.Large ? FindSightAround(pixels, near, 28, travel, expandedRing: true) : null)
                 ?? FindArcSightAround(pixels, near, 28, travel, arcRadius)
                 ?? (arcRadius == 50 ? null : FindArcSightAround(pixels, near, 28, travel))
-                ?? FindArcSightAround(pixels, near, 28, travel, 53);
+                ?? FindArcSightAround(pixels, near, 28, travel, 53)
+                ?? FindRolledSightAround(pixels, near, 28, travel, viewport.Large);
         }
         center ??= FindSight(pixels, 28) ?? FindArcSight(pixels, 28, arcRadius)
             ?? FindSight(pixels, travel)
             ?? (viewport.Large ? FindSight(pixels, travel, expandedRing: true) : null)
             ?? FindArcSight(pixels, travel, arcRadius)
             ?? (arcRadius == 50 ? null : FindArcSight(pixels, travel))
-            ?? FindArcSight(pixels, travel, 53) ?? FindRolledRedSight(pixels, travel);
-        // When a canopy strut, bright cockpit LED, or tracer momentarily obscures one of the four bars
-        // on an already-tracked sight, keep lock via 3-of-4 bars + strong ring confirmation nearby.
+            ?? FindArcSight(pixels, travel, 53)
+            ?? FindRolledSight(pixels, travel, viewport.Large);
+        // When a canopy strut, bright cockpit LED, orange hull, or tracer momentarily obscures one of the four bars
+        // or softens the outer ring on an already-tracked sight, keep lock via strict continuity checks.
         if (center is null && priorSight is { } recent)
         {
             center = FindSightAround(pixels, recent, 18, travel, minBars: 3)
-                ?? (viewport.Large ? FindSightAround(pixels, recent, 18, travel, expandedRing: true, minBars: 3) : null);
+                ?? (viewport.Large ? FindSightAround(pixels, recent, 18, travel, expandedRing: true, minBars: 3) : null)
+                ?? FindArcSight(pixels, travel, arcRadius, trackedContinuation: true)
+                ?? (arcRadius == 50 ? null : FindArcSight(pixels, travel, 50, trackedContinuation: true))
+                ?? FindArcSight(pixels, travel, 53, trackedContinuation: true);
         }
         if (center is not { } c)
         {
             _lastBox = _previousBox = null;
             _pendingMarker = _lastMarker = null;
-            _lastSight = null;
-            _trackFilter.Reset();
+            if (priorSight is null)
+            {
+                _lastSight = null;
+                _trackFilter.Reset();
+            }
             if (!_trackedArrow.Confirmed) _trackedArrow.Clear();
             return default;
         }
-        if (capturedAt is { } sightTime) _lastSight = (c, viewport.Large, sightTime);
+        if (capturedAt is { } sightTime) _lastSight = (c, viewport.Scale, sightTime);
         if (_lastBox.HasValue && (capturedAt is not { } now || now <= _lastPositionTime ||
             Stopwatch.GetElapsedTime(_lastPositionTime, now).TotalMilliseconds > MaxPredictionAgeMs))
             _lastBox = _previousBox = null;
         var sight = new TurretSight
         {
             Ring = IsRingGreen(frame, viewport, c) ? AimRing.Green : AimRing.Idle,
+            SelectedContactVisible = capturedAt.HasValue && SelectedContactPanel.Visible(frame, viewport.Width, viewport.Height),
             SightOffset = (c.X - Middle, c.Y - Middle),
             SightScale = viewport.Scale,
             CapturedAt = capturedAt,
@@ -207,7 +254,7 @@ public sealed partial class TurretHud(
         else
         {
             var preferred = selectedColor ?? _lastColor ?? TargetMarkerColor.Red;
-            bool contactPanel = capturedAt.HasValue && SelectedContactPanel.Visible(frame, viewport.Width, viewport.Height);
+            bool contactPanel = sight.SelectedContactVisible;
             candidate = ReadMarkers(frame, viewport, pixels, c, sight, preferred, contactPanel);
             if (!selectedColor.HasValue && (candidate is null || (_lastColor is null && !candidate.Value.NamedBox &&
                 candidate.Value.Sight.Cue != TargetCue.DirectionArrow)))
@@ -326,9 +373,14 @@ public sealed partial class TurretHud(
         bool weak = (marker.Sight.Cue == TargetCue.DirectionArrow &&
                 !(_trackedArrow.Confirmed && _trackedArrow.Near(marker.Position, marker.Sight.MarkerColor, capturedAt, large))) ||
             (marker.Sight.Cue == TargetCue.Brackets && !marker.NamedBox && !marker.Sight.MatchedPreviousBox);
-        bool jumped = capturedAt.HasValue && marker.NamedBox && last is { Sight.Cue: TargetCue.Brackets } prior &&
-            !changingColor && Recent(prior.Sight.CapturedAt, capturedAt) && DistanceSquared(prior.Position, marker.Position) > 96 * 96;
-        return jumped || (weak && (changingColor || (capturedAt.HasValue && !AgreesWith(last, marker))));
+        bool jumped = capturedAt.HasValue && marker.NamedBox &&
+            last is { Sight.Cue: TargetCue.Brackets or TargetCue.Predicted or TargetCue.LockReticle } prior &&
+            !changingColor && Recent(prior.Sight.CapturedAt, capturedAt) && DistanceSquared(prior.Position, marker.Position) > 64 * 64;
+        // Never snap to a distant ship on a single frame while the auto-gimbal ring is actively locked green.
+        bool greenJump = capturedAt.HasValue && marker.Sight.GreenRing && marker.Sight.Cue == TargetCue.Brackets &&
+            marker.Sight.TargetOffset is { } off && (off.X * off.X + off.Y * off.Y) > 120 * 120 &&
+            !AgreesWith(last, marker);
+        return jumped || greenJump || (weak && (changingColor || (capturedAt.HasValue && !AgreesWith(last, marker))));
     }
 
     private MarkerReading? ReadGreenLock(ReadOnlySpan<int> frame, Viewport viewport, Point c, TurretSight sight,
@@ -470,6 +522,12 @@ public sealed partial class TurretHud(
         // A green firing ring places the ship at the sight. A mark at the
         // arrow radius in this frame cannot give a bearing to an off-screen ship.
         if (sight.GreenRing) return null;
+        // If we JUST tracked an on-screen ship near the center of the viewport (< 150 ms ago), it cannot have
+        // teleported off-screen in one frame; suppress spurious bearing arrows that would whip the turret away.
+        if (capturedAt is { } nowTime && _lastBox is { } recentShip &&
+            Stopwatch.GetElapsedTime(recentShip.Time, nowTime).TotalMilliseconds <= MaxPredictionAgeMs &&
+            DistanceSquared(recentShip.Center, new Point(Middle, Middle)) <= 120 * 120)
+            return null;
         if (color == TargetMarkerColor.White) AddWhiteArrowEdges(pixels);
         if (warmScene) SeparateRedArrowFromScenery(pixels);
         var previousMarker = _lastMarker ?? _pendingMarker;
@@ -550,23 +608,25 @@ public sealed partial class TurretHud(
     }
 
     // In the alternate sight, the two bright arcs are just inside the auto-aim ring.
-    private static Point? FindArcSight(ReadOnlySpan<int> pixels, int travel, int radius = 50) =>
-        FindArcSightBox(pixels, Middle - travel, Middle + travel, Middle - travel, Middle + travel, radius);
+    private static Point? FindArcSight(ReadOnlySpan<int> pixels, int travel, int radius = 50, bool trackedContinuation = false) =>
+        FindArcSightBox(pixels, Middle - travel, Middle + travel, Middle - travel, Middle + travel, radius, trackedContinuation);
 
     private static Point? FindArcSightAround(ReadOnlySpan<int> pixels, Point anchor, int halfWindow, int travel, int radius = 50) =>
         FindArcSightBox(pixels,
             Math.Max(Middle - travel, anchor.X - halfWindow), Math.Min(Middle + travel, anchor.X + halfWindow),
-            Math.Max(Middle - travel, anchor.Y - halfWindow), Math.Min(Middle + travel, anchor.Y + halfWindow), radius);
+            Math.Max(Middle - travel, anchor.Y - halfWindow), Math.Min(Middle + travel, anchor.Y + halfWindow), radius, trackedContinuation: false);
 
-    private static Point? FindArcSightBox(ReadOnlySpan<int> pixels, int minX, int maxX, int minY, int maxY, int radius)
+    private static Point? FindArcSightBox(ReadOnlySpan<int> pixels, int minX, int maxX, int minY, int maxY, int radius, bool trackedContinuation)
     {
         Point? best = null;
         int bestScore = 0;
+        int minArcHits = trackedContinuation ? 10 : 12;
+        int minCenterContrast = trackedContinuation ? 50 : 40;
         for (int y = minY; y <= maxY; y++)
         for (int x = minX; x <= maxX; x++)
         {
             int i = y * Size + x;
-            if (Contrast(pixels, i - radius, 1) < 40 || Contrast(pixels, i + radius, 1) < 40) continue;
+            if (Contrast(pixels, i - radius, 1) < minCenterContrast || Contrast(pixels, i + radius, 1) < minCenterContrast) continue;
             int hits = 0, score = 0;
             for (int dy = -24; dy <= 24; dy += 8)
             {
@@ -579,7 +639,8 @@ public sealed partial class TurretHud(
                     if (contrast >= 40) { hits++; score += contrast; }
                 }
             }
-            if (hits >= 12 && score > bestScore && HasRing(pixels, x, y))
+            if (hits >= minArcHits && score > bestScore &&
+                (!trackedContinuation ? HasRing(pixels, x, y) : (score >= 720 && HasRing(pixels, x, y, relaxed: true))))
             {
                 best = new(x, y);
                 bestScore = score;
@@ -644,38 +705,99 @@ public sealed partial class TurretHud(
         return center;
     }
 
-    private static Point? FindRolledRedSight(ReadOnlySpan<int> pixels, int travel)
+    private static Point? FindRolledSightAround(ReadOnlySpan<int> pixels, Point anchor, int halfWindow, int travel, bool allowExpanded) =>
+        FindRolledSightBox(pixels,
+            Math.Max(Middle - travel, anchor.X - halfWindow), Math.Min(Middle + travel, anchor.X + halfWindow),
+            Math.Max(Middle - travel, anchor.Y - halfWindow), Math.Min(Middle + travel, anchor.Y + halfWindow),
+            step: 2, allowExpanded);
+
+    private static Point? FindRolledSight(ReadOnlySpan<int> pixels, int travel, bool allowExpanded) =>
+        FindRolledSightBox(pixels, Middle - travel, Middle + travel, Middle - travel, Middle + travel,
+            step: 4, allowExpanded);
+
+    private static Point? FindRolledSightBox(ReadOnlySpan<int> pixels, int minX, int maxX, int minY, int maxY, int step, bool allowExpanded)
     {
-        // This Starfarer sight has a small bright center dot and four red bars
-        // that rotate together. The outer solution ring stays a separate shape.
-        for (int y = Middle - travel; y <= Middle + travel; y++)
-        for (int x = Middle - travel; x <= Middle + travel; x++)
+        // Rolled turret crosshairs (white, cyan, orange, or red) keep four symmetric 90-degree bars at
+        // radius ~44..58 px joined by the outer solution ring. Coarse-to-fine search with flat offsets stays < 2 ms.
+        Point? coarseBest = null;
+        int coarseAngle = 0;
+        int coarseScore = 0;
+
+        for (int y = minY; y <= maxY; y += step)
+        for (int x = minX; x <= maxX; x += step)
         {
             int i = y * Size + x;
-            var (r, g, _) = Channels(pixels[i]);
-            if (r < 140 || r < g + 30) continue;
-            int background = Math.Max(Math.Max(pixels[i - 3] >> 16 & 255, pixels[i + 3] >> 16 & 255),
-                Math.Max(pixels[i - 3 * Size] >> 16 & 255, pixels[i + 3 * Size] >> 16 & 255));
-            if (r < background + 50) continue;
-            foreach (var angle in RolledBars)
+            int localBest = coarseScore;
+            int localAngle = -1;
+            for (int a = 1; a < RolledContrastBars.Length; a += 3) // Skip 0 deg (already checked by upright FindSight)
             {
-                int hits = 0;
-                for (int arm = 0; arm < 4; arm++)
+                int score = ScoreRolledArms(pixels, i, RolledContrastBars[a], minContrast: 45);
+                if (score > localBest)
                 {
-                    int onArm = 0;
-                    for (int n = arm * 3; n < arm * 3 + 3; n++)
-                    {
-                        int pixel = pixels[i + angle[n].Y * Size + angle[n].X];
-                        var (red, green, blue) = Channels(pixel);
-                        if (red >= 165 && red >= 2 * green + 40 && red >= 2 * blue + 30) onArm++;
-                    }
-                    if (onArm < 2) break;
-                    hits += onArm;
-                    if (arm == 3 && hits >= 10 && HasRing(pixels, x, y)) return new(x, y);
+                    localBest = score;
+                    localAngle = a;
                 }
             }
+            if (localAngle >= 0 && (HasRing(pixels, x, y) || (allowExpanded && HasRing(pixels, x, y, expanded: true))))
+            {
+                coarseScore = localBest;
+                coarseBest = new(x, y);
+                coarseAngle = localAngle;
+            }
         }
-        return null;
+
+        if (coarseBest is not { } seed) return null;
+
+        // Refine to 1 px center accuracy and 2-degree angle resolution around the coarse hit.
+        Point best = seed;
+        int bestScore = coarseScore;
+        int rx0 = Math.Max(minX, seed.X - step), rx1 = Math.Min(maxX, seed.X + step);
+        int ry0 = Math.Max(minY, seed.Y - step), ry1 = Math.Min(maxY, seed.Y + step);
+        for (int y = ry0; y <= ry1; y++)
+        for (int x = rx0; x <= rx1; x++)
+        {
+            int i = y * Size + x;
+            int localBest = bestScore;
+            for (int da = -2; da <= 2; da++)
+            {
+                int a = (coarseAngle + da + RolledContrastBars.Length) % RolledContrastBars.Length;
+                int score = ScoreRolledArms(pixels, i, RolledContrastBars[a], minContrast: 45);
+                if (score > localBest) localBest = score;
+            }
+            if (localBest > bestScore && (HasRing(pixels, x, y) || (allowExpanded && HasRing(pixels, x, y, expanded: true))))
+            {
+                bestScore = localBest;
+                best = new(x, y);
+            }
+        }
+        return best;
+    }
+
+    private static int ScoreRolledArms(ReadOnlySpan<int> pixels, int centerIndex, RolledArm[] arms, int minContrast)
+    {
+        int totalScore = 0;
+        int totalHits = 0;
+        for (int arm = 0; arm < 4; arm++)
+        {
+            var a = arms[arm];
+            int mid = ContrastOffset(pixels, centerIndex + a.MidOffset, a.PerpOffset);
+            if (mid < minContrast) return 0;
+            int inner = ContrastOffset(pixels, centerIndex + a.InnerOffset, a.PerpOffset);
+            int outer = ContrastOffset(pixels, centerIndex + a.OuterOffset, a.PerpOffset);
+            int armHits = 1 + (inner >= minContrast ? 1 : 0) + (outer >= minContrast ? 1 : 0);
+            if (armHits < 2) return 0;
+            totalHits += armHits;
+            totalScore += mid + Math.Max(0, inner) + Math.Max(0, outer);
+        }
+        return totalHits >= 10 ? totalScore : 0;
+    }
+
+    private static int ContrastOffset(ReadOnlySpan<int> p, int i, int offset)
+    {
+        var (r, g, b) = Channels(p[i]);
+        var (r1, g1, b1) = Channels(p[i - offset]);
+        var (r2, g2, b2) = Channels(p[i + offset]);
+        return Math.Max(r - Math.Max(r1, r2), Math.Max(g - Math.Max(g1, g2), b - Math.Max(b1, b2)));
     }
 
     private static int BarContrast(ReadOnlySpan<int> p, int i, int across)
@@ -698,7 +820,7 @@ public sealed partial class TurretHud(
 
     // In a wide search, menu artwork or text can resemble four short bars. Confirm that
     // a thin circumference joins them, including when its idle color blends into scenery.
-    private static bool HasRing(ReadOnlySpan<int> pixels, int x, int y, bool expanded = false, bool strict = false)
+    private static bool HasRing(ReadOnlySpan<int> pixels, int x, int y, bool expanded = false, bool strict = false, bool relaxed = false)
     {
         var samples = expanded ? ExpandedSightSamples : RingSamples;
         double radius = expanded ? ExpandedSightRadius : RingRadius;
@@ -719,30 +841,35 @@ public sealed partial class TurretHud(
                 }
             }
         }
-        return hits >= (strict ? samples.Length * 3 / 4 : samples.Length / 2);
+        int required = strict ? samples.Length * 3 / 4 : relaxed ? samples.Length / 3 : samples.Length / 2;
+        return hits >= required;
     }
 
     private static bool IsRingGreen(ReadOnlySpan<int> frame, Viewport viewport, Point sight)
     {
-        // Downsampling the Starfarer sight can drop its one-pixel green stroke.
+        // Downsampling enlarged sights can drop their one-pixel green stroke.
         // Check the circumference in the capture, around the moving sight center.
         var center = viewport.ToFrame(sight);
-        var samples = viewport.Large ? LargeRingSamples : RingSamples;
-        if (HasGreenRing(frame, viewport, center, RingRadius * viewport.Scale, samples)) return true;
-        // The photographed Starfarer ring can expand from 91 to about 99 pixels.
-        // Each radius must independently cover three quarters of the circumference.
-        return viewport.Large && HasGreenRing(frame, viewport, center, ExpandedLargeRingRadius, ExpandedLargeRingSamples);
+        var (normalSamples, expandedSamples) = ScaledRingSamples.TryGetValue(viewport.Scale, out var cached)
+            ? cached
+            : (RingSamples, ExpandedSightSamples);
+        if (HasGreenRing(frame, viewport, center, RingRadius * viewport.Scale, normalSamples)) return true;
+        // Enlarged turret rings can expand by ~7.5% during combat; confirm independently at the expanded radius.
+        return viewport.Large && HasGreenRing(frame, viewport, center, ExpandedSightRadius * viewport.Scale, expandedSamples);
     }
 
     private static bool HasGreenRing(ReadOnlySpan<int> frame, Viewport viewport, Point center, double radius, Point[] samples)
     {
         int reach = (int)Math.Round(4 * viewport.Scale), backgroundGap = (int)Math.Round(7 * viewport.Scale);
         int side = viewport.Large ? 1 : 0, hits = 0;
+        int minPad = reach + backgroundGap + side + 2;
         foreach (var sample in samples)
         {
+            int px = center.X + sample.X, py = center.Y + sample.Y;
+            if (px < minPad || px >= viewport.Width - minPad || py < minPad || py >= viewport.Height - minPad) continue;
             int sx = RadialComponent(sample.X, radius), sy = RadialComponent(sample.Y, radius);
             int radial = sy * viewport.Width + sx, tangent = sx * viewport.Width - sy;
-            int i = (center.Y + sample.Y) * viewport.Width + center.X + sample.X;
+            int i = py * viewport.Width + px;
             for (int offset = -side; offset <= side; offset++)
             {
                 if (HasGreenStroke(frame, i + offset * tangent, radial, reach, backgroundGap, viewport.Large))

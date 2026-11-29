@@ -1,0 +1,86 @@
+namespace ScCrewmate.Core;
+
+/// <summary>Local game hotkeys and the operator console share one set of switches.</summary>
+public sealed class LocalAgentControls
+{
+    public ManualSeatGate Seat { get; } = new();
+    public Feature Fire { get; } = new("auto-fire", '1', "Fire while the auto-aim ring is green", requiresTurret: true, implemented: true);
+    public Feature Track { get; } = new("track", '2', "Follow the selected target", requiresTurret: true, implemented: true);
+    public Feature Walk { get; } = new("walk", '↑', "Walk forward (local Up Arrow)", implemented: true);
+    public FeatureSet Features { get; }
+
+    private readonly Func<bool> _focused;
+    private readonly Lock _sync = new();
+    private bool _upDown, _leftDown, _walking, _stopped;
+
+    public LocalAgentControls(IJoystickOutput joystick, TurretGunner gunner, Func<bool> focused)
+    {
+        _focused = focused;
+        Features = new FeatureSet([Fire, Track, Walk], Seat);
+        Features.ActiveChanged += (_, _) => Apply();
+        Seat.Changed += Apply;
+
+        void Apply()
+        {
+            lock (_sync)
+            {
+                if (Walk.Enabled && (Seat.InTurret || _stopped || !_focused()))
+                {
+                    Features.SetEnabled(Walk, false);
+                    return;
+                }
+                // Walking and turret pitch share Y. Release it before the gunner takes over.
+                if (_walking && !Walk.Enabled)
+                {
+                    joystick.SetAxis(JoystickAxis.Y, 0);
+                    _walking = false;
+                }
+                gunner.SetModes(Features.IsActive(Track), Features.IsActive(Fire), attention: false);
+                if (!_walking && Walk.Enabled)
+                {
+                    joystick.SetAxis(JoystickAxis.Y, 1);
+                    _walking = true;
+                }
+            }
+        }
+    }
+
+    public void OnKey(KeyEvent key)
+    {
+        if (key.VirtualKey is not (VirtualKeys.Up or VirtualKeys.Left)) return;
+        lock (_sync)
+        {
+            ref bool down = ref (key.VirtualKey == VirtualKeys.Up ? ref _upDown : ref _leftDown);
+            if (down == key.IsDown) return;
+            down = key.IsDown;
+            if (_stopped || !down || !_focused()) return;
+
+            if (key.VirtualKey == VirtualKeys.Up)
+            {
+                if (!Seat.InTurret) Features.Toggle(Walk);
+                return;
+            }
+
+            bool enableGunner = !(Features.IsActive(Track) || Features.IsActive(Fire));
+            if (!enableGunner) Seat.Set(false);
+            Features.SetEnabled(Track, enableGunner);
+            Features.SetEnabled(Fire, enableGunner);
+            if (enableGunner) Seat.Set(true);
+        }
+    }
+
+    public void Tick()
+    {
+        lock (_sync)
+            if (Walk.Enabled && !_focused()) Features.SetEnabled(Walk, false);
+    }
+
+    public void Stop()
+    {
+        lock (_sync)
+        {
+            _stopped = true;
+            Features.DisableAll();
+        }
+    }
+}

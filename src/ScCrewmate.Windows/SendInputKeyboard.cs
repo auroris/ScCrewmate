@@ -10,6 +10,7 @@ namespace ScCrewmate.Windows;
 /// </summary>
 public sealed class SendInputKeyboard : IKeyboardOutput
 {
+    internal static readonly nuint EventTag = 0x53430000u ^ (uint)Environment.ProcessId;
     private const uint INPUT_KEYBOARD = 1;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_SCANCODE = 0x0008;
@@ -23,7 +24,7 @@ public sealed class SendInputKeyboard : IKeyboardOutput
         var input = new INPUT
         {
             type = INPUT_KEYBOARD,
-            data = new InputUnion { keyboard = new KEYBDINPUT { wScan = scanCode, dwFlags = flags } },
+            data = new InputUnion { keyboard = new KEYBDINPUT { wScan = scanCode, dwFlags = flags, dwExtraInfo = EventTag } },
         };
 
         if (SendInput(1, [input], Marshal.SizeOf<INPUT>()) != 1)

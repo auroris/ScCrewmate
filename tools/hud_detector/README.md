@@ -99,8 +99,13 @@ Use the archive and Python environment from the model comparison. In `captures/h
 
 The local `captures/regression/corpus-input.jsonl` lists the saved gameplay frames used for the partial-corner comparison. It includes the run screenshots with their capture times, the two native recordings and the full-resolution diagnostic snapshots. Standalone snapshots start a fresh track. The regression input, results, images and recordings all live under the Git-ignored `captures/` directory.
 
+Ordinary replay defaults to the live hybrid tracker. It loads the bundled YOLO model once and resets the track at capture gaps. To compare hybrid and rules on the same frames, run both commands.
+
 ```powershell
 dotnet run --project tools/hud_detector/Replay/HudReplay.csproj -c Release -- captures captures/regression/corpus-input.jsonl captures/regression/current.jsonl
+dotnet run --project tools/hud_detector/Replay/HudReplay.csproj -c Release -- captures captures/regression/corpus-input.jsonl captures/regression/rules.jsonl --detector rules
 ```
+
+`--detector yolo` selects the live YOLO-only mode. Use `--model <path>` to supply a different ONNX model for hybrid or YOLO. Both modes require a loadable model. Replay prints the model path and execution provider at startup. Every output row records the selected `Detector` and whether the returned cue came from YOLO (`NeuralDetection`). The `--corners` feature export defaults to rules.
 
 Use `captures/regression/partial-corners-reviewed.csv` for the seven visually reviewed box centers and the tracer-over-chat control. The full replay also includes frames without position annotations. The HUD unit tests use the separate `captures/fixtures/` crops.

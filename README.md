@@ -1,8 +1,8 @@
 # ScCrewmate
 
 ScCrewmate is a Star Citizen assistant for a two-PC multibox setup. An alt account sits in a
-ship's turret on the alt PC, and ScCrewmate works that turret and repeats selected keys from
-the main PC. It reads the game screen and uses vJoy for turret steering and firing.
+ship's turret on the alt PC. Agent reads that client's HUD and uses vJoy to steer and fire.
+Its walking and gunner hotkeys run locally on the alt.
 
 ScCrewmate is a personal project and is unaffiliated with Cloud Imperium Games.
 
@@ -14,11 +14,10 @@ the order.
 
 | Program | Runs on | Working | Planned |
 |---|---|---|---|
-| `sc-remote` | Main PC, beside the keyboard | Up-arrow autorun, sending 5, T and Alt+T to the alt PC, the attention button | Recording store terminals |
-| `sc-agent` | Alt PC, beside the turret client | Following a selected target, firing on a bright green auto-aim ring, attention button, key repeating | Recentering with C, reading position |
+| `sc-remote` | Main PC, beside the keyboard | Up-arrow autorun | Recording store terminals |
+| `sc-agent` | Alt PC, beside the turret client | Local walking toggle, hostile acquisition, tracking, green-ring firing and idle recentering | Reading position |
 
-The working features pass their unit tests, and both programs start, install the keyboard
-listener and exchange datagrams on one PC. HUD recognition is tested against turret screenshots.
+Agent's UDP receiver is disabled. Select or clear targets directly in the game with your keyboard and mouse.
 
 ## Run
 
@@ -29,67 +28,52 @@ dotnet test ScCrewmate.slnx
 ```
 
 The Windows .NET 11 SDK includes the Windows Desktop Runtime that the agent uses to
-encode PNG screenshots. Start the agent on the alt PC. Windows asks once whether `sc-agent` may receive network
-traffic; allow it on the private network.
+encode PNG screenshots. Start the agent on the alt PC.
 
 ```bash
 dotnet run --project src/ScCrewmate.Agent
 ```
 
-Start the remote on the main PC, naming the alt PC:
+For the separate keyboard autorun on the main PC, start the optional remote:
 
 ```bash
-dotnet run --project src/ScCrewmate.Remote -- --agent ALTPC
+dotnet run --project src/ScCrewmate.Remote
 ```
 
 | Program | Option | Default | Purpose |
 |---|---|---|---|
-| `sc-remote` | `--agent <name or address>[:port]` | none | The alt PC that receives targeting keys. |
 | `sc-remote` | `--autorun-windows <patterns>` | `Star Citizen;*Moonlight*` | Windows in which up arrow starts autorun. |
-| `sc-remote` | `--game-window <patterns>` | `Star Citizen` | The primary game window whose targeting keys are sent. |
-| `sc-remote` | `--attention-button <number>` | `5` | The mouse button that calls the alt's attention. 4 and 5 are the side buttons. |
-| `sc-agent` | `--controls keyboard` or `vjoy` | `keyboard` | How the agent operates the game. See [Virtual joystick](#virtual-joystick). |
+| `sc-remote` | `--game-window <patterns>` | `Star Citizen` | The primary game window for chat tracking. |
+| `sc-agent` | `--controls vjoy` | `vjoy` | Agent uses the virtual joystick for both walking and turret controls. |
 | `sc-agent` | `--vjoy-device <number>` | `1` | The vJoy device to feed. |
 | `sc-agent` | `--bind` | off | Runs the binding helper in place of the console. |
 | `sc-agent` | `--debug` | off | Centers the stick on the first frame with no position cue. |
-| `sc-agent` | `--target-color auto`, `red` or `white` | `auto` | Restricts tracking to the specified color when you know the selected contact's marker. |
-| `sc-agent` | `--port <number>` | `47815` | UDP port that receives targeting keys. |
-| `sc-agent` | `--game-window <patterns>` | `Star Citizen` | The window that must have focus before the agent presses a key. |
+| `sc-agent` | `--target-color red`, `white` or `auto` | `red` | Tracks the specified marker color. Use `auto` to accept either color. |
+| `sc-agent` | `--game-window <patterns>` | `Star Citizen` | The game window where Agent accepts the local arrow hotkeys and reads the HUD. |
 
 A pattern list separates window titles with semicolons. A pattern matches the whole title,
 and a leading or trailing `*` matches any text. If the Moonlight window's title lacks the
 word "Moonlight", pass its title in `--autorun-windows`.
 
-## Console keys
+## Agent controls
 
-```text
-ScCrewmate agent (alt PC)
+With Star Citizen focused on the alt, press **Up Arrow** on foot to hold vJoy Y at full positive. Press it again to center Y and stop walking. Bind the on-foot Joystick / HOTAS action **Move Forward / Backward** to Y. The binding helper can pulse the Y axis while assigning it.
 
-  [T] In turret (manual switch)                   YES
+Press **Left Arrow** in the turret to enable tracking and green-ring firing together. A second press disables both and releases the stick and trigger. Switching to the gunner releases any walking hold. Up Arrow is ignored while the turret is active. Holding either arrow counts as one press. Switching away from the game releases walking. Both arrow keys pass through to the game.
 
-  [1] Fire while the auto-aim ring is green       ON  - holding fire
-  [2] Follow the selected target                   ON  - following arrow
-  [3] Hold C to recenter when there is no target  off  (planned)
-  [4] Repeat 5, T and Alt+T from the main PC      off
-  [5] Read position from the screen               off  (planned)
-  [6] Attention button engages or stops the turret off
+While the gunner is on, Agent taps the keyboard **5** key (target nearest hostile) after one second with no contact on the turret HUD. Automatic taps are at least five seconds apart, including after a brief reacquisition. A visible contact panel, target marker or green ring preserves the selection. An unreadable HUD or a sustained capture gap restarts the one-second observation.
 
-  [K] Turn everything off    [Q] Quit
-```
+After one minute without keyboard input, mouse input, turret steering or firing, Agent holds **C** for five seconds to recenter. It repeats once per minute while idle. New control input ends the hold immediately. Agent's own `5` taps and `C` holds are excluded from the idle timer. Opening chat, switching away from the game or turning the gunner off releases the keys and resets both timers.
 
-| Key | Action |
+The console retains the individual switches for testing.
+
+| Console key | Action |
 |---|---|
-| A feature's number | Switches that feature on or off. |
-| `T` | Sets whether the alt sits in a turret. Turret features act only while this reads `YES`. |
-| `K` | Switches every feature off. |
-| `Q` | Switches every feature off and exits. |
-
-Every feature starts off. A turret feature that is switched on while `T` reads `no` shows
-`on, waiting for turret` and starts acting when `T` changes to `YES`.
-
-The `T` switch stands in for the game's telemetry service. Star Citizen 5.0 reports the
-current seat through that service, and the agent will read it there once 5.0 reaches the
-LIVE channel.
+| `T` | Set the turret seat manually. Left Arrow handles this switch during normal play. |
+| `1` | Toggle green-ring firing. |
+| `2` | Toggle tracking. |
+| `K` | Release walking and switch every feature off. |
+| `Q` | Release controls and exit. |
 
 ## Autorun
 
@@ -107,29 +91,6 @@ While the chat box is open in that window, up arrow, W and S belong to chat and 
 continues. Typing a "w" lifts the key, so the remote presses W again 150 ms after chat
 closes. See [Chat](#chat) for how the remote follows the chat box.
 
-## Targeting keys
-
-With the feature on in both consoles, the remote watches the primary game window for three
-keys and the agent taps the same key on the alt PC, or the matching joystick button with
-`--controls vjoy`:
-
-| Key on the main PC | Game action |
-|---|---|
-| `5` | Target nearest |
-| `T` | Target under cursor |
-| `Alt+T` | Untarget |
-
-The remote sends a key once per press and skips combinations with Shift or Ctrl. The agent
-presses a key only while its feature is active, which requires the turret switch, and the
-alt's game window has focus. Other requests count as `skipped` in the agent console.
-
-The remote holds the targeting keys back while the chat box is open in the primary game
-window, and its console shows `chat open, keys held back`. See [Chat](#chat).
-
-The agent accepts four named commands over UDP and nothing else: the three targeting keys
-and the attention button. Traffic on that port can do only what those commands do, and only
-while the matching feature is switched on in the agent console.
-
 ## Turret gunner
 
 The gunner uses the installed LIVE build's default Joystick / HOTAS bindings on the alt PC.
@@ -141,7 +102,7 @@ dotnet run --project src/ScCrewmate.Agent -- --controls vjoy
 ```
 
 For a steering-only run, press `T` in the agent console to mark the alt as seated, then
-press `2` for tracking. Leave auto-fire (`1`), key repeating (`4`) and attention (`6`) off.
+press `2` for tracking. Leave auto-fire (`1`) off.
 Return focus to the game and select a target there. These controls work with the agent alone.
 
 The agent follows the selected target's red or white direction arrow for a distant bearing.
@@ -242,15 +203,6 @@ the last tracked capture and the first missed capture. Look up those frame numbe
 the CSV for their timestamps and stick positions. A continuous loss produces one pair,
 including when production is still holding its last turn.
 
-## Attention button
-
-If enabled on both PCs, mouse button 5 on the main PC can engage a manually selected target
-or pause the gunner. An engagement uses the same tracking and green-ring checks as the
-automatic switches. Pressing the button during an engagement or while auto-fire has a
-target releases fire and centers the stick. A further press with a selected target resumes.
-Losing the target ends a button-initiated engagement. The automatic switches continue
-waiting for the next manual selection.
-
 ## Virtual joystick
 
 With `--controls vjoy` the agent operates the game through a vJoy virtual joystick, which
@@ -261,13 +213,9 @@ The agent uses this layout on the vJoy device:
 
 | Control | Game function | Used by |
 |---|---|---|
-| Button 1 | Vehicles - Weapons → Weapon Preset - Fire | Attention button, auto-fire |
-| Button 2 | Target under cursor | Targeting keys |
-| Button 3 | Untarget | Targeting keys |
-| Button 4 | Target nearest | Optional targeting-key repeat |
-| Button 5 | Recenter turret (hold) | Recenter (planned) |
+| Button 1 | Vehicles - Weapons → Weapon Preset - Fire | Auto-fire |
 | X axis | Turret yaw | Tracking |
-| Y axis | Turret pitch | Tracking |
+| Y axis | Turret pitch, on-foot Move Forward / Backward | Tracking, walking toggle |
 
 Set it up once on the alt PC:
 

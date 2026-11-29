@@ -12,6 +12,7 @@ public static class VirtualKeys
 {
     public const int Enter = 0x0D;
     public const int Escape = 0x1B;
+    public const int Left = 0x25;
     public const int Up = 0x26;
     public const int D5 = 0x35;
     public const int S = 0x53;
@@ -26,6 +27,7 @@ public static class VirtualKeys
 /// <summary>Keyboard scan codes for the keys ScCrewmate presses. Games read scan codes.</summary>
 public static class ScanCodes
 {
+    public const ushort C = 0x2E;
     public const ushort D5 = 0x06;
     public const ushort W = 0x11;
     public const ushort T = 0x14;

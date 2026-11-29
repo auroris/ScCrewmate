@@ -322,6 +322,7 @@ def run(archive):
                 str(request),
                 str(out / (phase + "-corners.jsonl")),
                 "--corners",
+                "--detector", "rules",
             ],
             check=True,
         )

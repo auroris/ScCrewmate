@@ -12,6 +12,7 @@ namespace ScCrewmate.Windows;
 public sealed class KeyboardHook : IDisposable
 {
     private const int WH_KEYBOARD_LL = 13;
+    private const int WH_MOUSE_LL = 14;
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_SYSKEYDOWN = 0x0104;
     private const uint WM_QUIT = 0x0012;
@@ -23,12 +24,17 @@ public sealed class KeyboardHook : IDisposable
     private readonly ManualResetEventSlim _ready = new();
     private readonly Thread _thread;
     private readonly HookProc _callback;
+    private readonly HookProc? _mouseCallback;
+    private readonly Lock _activityLock = new();
+    private readonly HashSet<int> _held = [];
+    private bool _hadInput;
     private uint _threadId;
     private int _startError;
 
-    public KeyboardHook()
+    public KeyboardHook(bool monitorControlActivity = false)
     {
         _callback = Callback;
+        if (monitorControlActivity) _mouseCallback = MouseCallback;
         _ = Task.Run(DispatchAsync);
         _thread = new Thread(RunHook) { IsBackground = true, Name = "ScCrewmate keyboard hook" };
         _thread.Start();
@@ -45,6 +51,27 @@ public sealed class KeyboardHook : IDisposable
     /// <summary>Raised when a <see cref="KeyChanged"/> handler throws.</summary>
     public event Action<Exception>? HandlerFailed;
 
+    /// <summary>Counts held controls and brief input between polls, including input from a streaming client.</summary>
+    public bool ReadControlActivity()
+    {
+        lock (_activityLock)
+        {
+            bool active = _hadInput || _held.Count > 0;
+            _hadInput = false;
+            return active;
+        }
+    }
+
+    private void RecordButton(int key, bool down)
+    {
+        lock (_activityLock)
+        {
+            _hadInput = true;
+            if (down) _held.Add(key);
+            else _held.Remove(key);
+        }
+    }
+
     // Windows calls the hook on the thread that installed it, and that thread must pump
     // messages. Windows removes a hook whose callback is slow, so the callback only queues.
     private void RunHook()
@@ -58,6 +85,18 @@ public sealed class KeyboardHook : IDisposable
             return;
         }
 
+        nint mouse = 0;
+        if (_mouseCallback is not null)
+        {
+            mouse = SetWindowsHookExW(WH_MOUSE_LL, _mouseCallback, GetModuleHandleW(null), 0);
+            if (mouse == 0)
+            {
+                _startError = Marshal.GetLastPInvokeError();
+                UnhookWindowsHookEx(hook);
+                _ready.Set();
+                return;
+            }
+        }
         PeekMessageW(out _, 0, 0, 0, 0);
         _ready.Set();
 
@@ -65,6 +104,7 @@ public sealed class KeyboardHook : IDisposable
         {
         }
 
+        if (mouse != 0) UnhookWindowsHookEx(mouse);
         UnhookWindowsHookEx(hook);
     }
 
@@ -74,6 +114,8 @@ public sealed class KeyboardHook : IDisposable
         {
             var data = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
             var isDown = wParam is WM_KEYDOWN or WM_SYSKEYDOWN;
+            if (_mouseCallback is not null && ((data.flags & LLKHF_INJECTED) == 0 || data.dwExtraInfo != SendInputKeyboard.EventTag))
+                RecordButton((int)data.vkCode, isDown);
             _events.Writer.TryWrite(new KeyEvent(
                 (int)data.vkCode,
                 isDown,
@@ -82,6 +124,25 @@ public sealed class KeyboardHook : IDisposable
         }
 
         return CallNextHookEx(0, code, wParam, lParam);
+    }
+
+    private nint MouseCallback(int code, nint message, nint data)
+    {
+        if (code >= 0)
+        {
+            // Button messages use adjacent down/up pairs. XBUTTON1/2 share a message.
+            int button = message switch
+            {
+                0x0201 or 0x0202 => 1,
+                0x0204 or 0x0205 => 2,
+                0x0207 or 0x0208 => 4,
+                0x020B or 0x020C => (Marshal.ReadInt32(data, 8) >> 16) == 1 ? 5 : 6,
+                _ => 0,
+            };
+            if (button != 0) RecordButton(button, message is 0x0201 or 0x0204 or 0x0207 or 0x020B);
+            else lock (_activityLock) _hadInput = true; // movement or wheel
+        }
+        return CallNextHookEx(0, code, message, data);
     }
 
     private async Task DispatchAsync()

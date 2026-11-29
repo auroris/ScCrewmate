@@ -12,7 +12,7 @@ public readonly record struct TurretSample(TurretSight Sight, double StickX, dou
 
 /// <summary>The sole owner of the turret axes and fire button. Every press requires a fresh HUD reading.</summary>
 public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> readSight, Func<bool> gameFocused,
-    TrackingMode mode = TrackingMode.Production)
+    TrackingMode mode = TrackingMode.Production, TurretKeyboardControls? keyboardControls = null)
 {
     private readonly Lock _sync = new();
     private readonly TurretController _controller = new();
@@ -34,11 +34,13 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         {
             (_track, _autoFire, _attention) = (track, autoFire, attention);
             if (!attention) _engagedByButton = _paused = false;
-            if (!track && !autoFire && !attention) _sight = default;
+            bool disabled = !track && !autoFire && !attention;
+            if (disabled) _sight = default;
             // Turning a mode off releases its output immediately. Enabling one waits for the next frame.
             bool keepAxes = !_paused && (_track || _engagedByButton);
             if (!keepAxes) ResetTracking();
-            Apply(keepAxes ? _x : 0, keepAxes ? _y : 0, _firing && !_paused && (_autoFire || _engagedByButton));
+            try { Apply(keepAxes ? _x : 0, keepAxes ? _y : 0, _firing && !_paused && (_autoFire || _engagedByButton)); }
+            finally { if (disabled) keyboardControls?.Reset(); }
         }
     }
 
@@ -46,64 +48,84 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
     {
         lock (_sync)
         {
-            bool active = _track || _autoFire || _attention;
-            bool wasGreen = _sight.GreenRing;
-            bool hadCapture = _sight.CapturedAt.HasValue;
-            bool focused = active && gameFocused();
-            _sight = focused ? readSight() : default;
-            // The previous poll must have supplied a fresh frame, so a second missed capture always releases.
-            bool singleMiss = _sight.CapturedAt is null && _sight.Ring == AimRing.Unseen && focused && gameFocused();
-            bool holdThroughMiss = _firing && wasGreen && singleMiss;
-            bool holdSteeringThroughMiss = mode == TrackingMode.Production && hadCapture && singleMiss && (_x != 0 || _y != 0);
-            bool predicting = _followingBrackets && _sight.Cue == TargetCue.Predicted;
-            bool hasPosition = _sight.HasTarget || predicting;
-            bool steer = !_paused && (_track || _engagedByButton);
-            if (wasGreen && !_sight.GreenRing && _sight.CapturedAt.HasValue) _greenFadedAt = _sight.CapturedAt;
-
-            double x = 0, y = 0;
-            var state = SteeringState.Neutral;
-            if (steer && hasPosition)
+            try { return UpdateTurret(); }
+            catch
             {
-                if (_sight.Cue == TargetCue.DirectionArrow)
+                keyboardControls?.Reset();
+                throw;
+            }
+        }
+    }
+
+    private TurretSample UpdateTurret()
+    {
+        bool active = _track || _autoFire || _attention;
+        bool wasGreen = _sight.GreenRing;
+        bool hadCapture = _sight.CapturedAt.HasValue;
+        bool focused = active && gameFocused();
+        _sight = focused ? readSight() : default;
+        // The previous poll must have supplied a fresh frame, so a second missed capture always releases.
+        bool singleMiss = _sight.CapturedAt is null && _sight.Ring == AimRing.Unseen && focused && gameFocused();
+        bool holdThroughMiss = _firing && wasGreen && singleMiss;
+        bool holdSteeringThroughMiss = mode == TrackingMode.Production && hadCapture && singleMiss && (_x != 0 || _y != 0);
+        bool predicting = _followingBrackets && _sight.Cue == TargetCue.Predicted;
+        bool hasPosition = _sight.HasTarget || predicting;
+        bool steer = !_paused && (_track || _engagedByButton);
+        if (wasGreen && !_sight.GreenRing && _sight.CapturedAt.HasValue) _greenFadedAt = _sight.CapturedAt;
+
+        double x = 0, y = 0;
+        var state = SteeringState.Neutral;
+        if (steer && hasPosition)
+        {
+            if (_sight.Cue == TargetCue.DirectionArrow)
+            {
+                _controller.Reset();
+                (x, y) = (_sight.X, _sight.Y);
+                _followingBrackets = false;
+            }
+            else
+            {
+                var offset = _sight.TargetOffset ?? _sight.AimOffset;
+                if (offset is { } error)
                 {
-                    _controller.Reset();
-                    (x, y) = (_sight.X, _sight.Y);
-                    _followingBrackets = false;
+                    var sightOffset = _sight.SightOffset ?? (0, 0);
+                    (x, y) = _controller.Update(
+                        error.X,
+                        error.Y,
+                        _sight.SightScale,
+                        _sight.CapturedAt,
+                        allowIntegral: _sight.Cue != TargetCue.Predicted,
+                        sightOffsetX: sightOffset.X,
+                        sightOffsetY: sightOffset.Y);
                 }
                 else
                 {
-                    var offset = _sight.TargetOffset ?? _sight.AimOffset;
-                    if (offset is { } error)
-                    {
-                        (x, y) = _controller.Update(error.X, error.Y, _sight.SightScale, _sight.CapturedAt,
-                            allowIntegral: _sight.Cue != TargetCue.Predicted);
-                    }
-                    else
-                    {
-                        // Synthetic unit-test sights without pixel offsets supply stick deflections directly.
-                        bool hold = _followingBrackets && (_sight.TargetCentered || (predicting && _sight.GreenRing));
-                        (x, y) = hold ? (_x, _y) : (_sight.X, _sight.Y);
-                    }
-                    _followingBrackets = true;
+                    // Synthetic unit-test sights without pixel offsets supply stick deflections directly.
+                    bool hold = _followingBrackets && (_sight.TargetCentered || (predicting && _sight.GreenRing));
+                    (x, y) = hold ? (_x, _y) : (_sight.X, _sight.Y);
                 }
-                _lostTurn = null;
-                state = SteeringState.Tracking;
+                _followingBrackets = true;
             }
-            else if (steer && holdSteeringThroughMiss)
-            {
-                (x, y, state) = (_x, _y, SteeringState.HoldingTurn);
-            }
-            else if (steer && mode == TrackingMode.Production && _sight.CapturedAt is { } time && (_x != 0 || _y != 0))
-            {
-                (x, y, state) = ContinueLostTurn(time);
-            }
-            if (state == SteeringState.Neutral) ResetTracking();
-            bool keepTrigger = _sight.GreenRing || holdThroughMiss;
-            if (!hasPosition && !keepTrigger && state == SteeringState.Neutral) _engagedByButton = false;
-            bool fire = keepTrigger && !_paused && (_autoFire || _engagedByButton);
-            Apply(x, y, fire);
-            return new(_sight, _x, _y == 0 ? 0 : -_y, _firing) { Steering = state };
+            _lostTurn = null;
+            state = SteeringState.Tracking;
         }
+        else if (steer && holdSteeringThroughMiss)
+        {
+            (x, y, state) = (_x, _y, SteeringState.HoldingTurn);
+        }
+        else if (steer && mode == TrackingMode.Production && _sight.CapturedAt is { } time && (_x != 0 || _y != 0))
+        {
+            (x, y, state) = ContinueLostTurn(time);
+        }
+        if (state == SteeringState.Neutral) ResetTracking();
+        bool keepTrigger = _sight.GreenRing || holdThroughMiss;
+        if (!hasPosition && !keepTrigger && state == SteeringState.Neutral) _engagedByButton = false;
+        bool fire = keepTrigger && !_paused && (_autoFire || _engagedByButton);
+        Apply(x, y, fire);
+        var sample = new TurretSample(_sight, _x, _y == 0 ? 0 : -_y, _firing) { Steering = state };
+        if (focused && !_paused) keyboardControls?.Update(sample);
+        else keyboardControls?.Reset();
+        return sample;
     }
 
     private (double X, double Y, SteeringState State) ContinueLostTurn(long now)
