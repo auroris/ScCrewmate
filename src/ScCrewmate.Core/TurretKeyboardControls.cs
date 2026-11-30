@@ -2,9 +2,10 @@ namespace ScCrewmate.Core;
 
 /// <summary>Schedules the turret's recenter hold, nearest-hostile acquisition, and unreachable-target cycling from the gunner loop.</summary>
 public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> readManualActivity,
-    Func<bool> gameAcceptsKeys, TimeProvider? clock = null)
+    Func<bool> gameAcceptsKeys, TimeProvider? clock = null, IJoystickOutput? joystick = null,
+    OutputBindings? outputs = null, Func<bool>? vjoyOutputAllowed = null)
 {
-    /// <summary>How long a tapped key stays down.</summary>
+    /// <summary>How long a tapped control stays active.</summary>
     public static readonly TimeSpan TapLength = TimeSpan.FromMilliseconds(60);
     private static readonly TimeSpan RecenterInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan RecenterHold = TimeSpan.FromSeconds(5);
@@ -15,6 +16,10 @@ public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> 
     private static readonly TimeSpan CycleNoticeDuration = TimeSpan.FromMilliseconds(1500);
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private readonly UnreachableTargetDetector _unreachable = new();
+    private readonly ActionOutput _output = new(joystick, keyboard);
+    private readonly ActionBinding _targetBinding = (outputs ?? ControlBindings.Default.Outputs).TargetHostile;
+    private readonly ActionBinding _recenterBinding = (outputs ?? ControlBindings.Default.Outputs).RecenterTurret;
+    private readonly Func<bool> _vjoyAllowed = vjoyOutputAllowed ?? (() => true);
     private TimeSpan? _idleSince, _recenterDown;
     private TimeSpan? _targetMissingSince, _targetDown, _lastTargetTap, _lastHud;
     private TimeSpan? _cycleSettleUntil, _lastUnreachableCycleAt;
@@ -40,17 +45,39 @@ public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> 
             ? LastCycleReason
             : UnreachableReason.None;
 
+    private bool CanSend(ActionBinding binding) => binding.IsKeyboard ? gameAcceptsKeys() : _vjoyAllowed();
+
     public void Update(TurretSample sample)
     {
-        if (!gameAcceptsKeys())
+        bool canRecenter = CanSend(_recenterBinding);
+        bool canTarget = CanSend(_targetBinding);
+        if (!canRecenter && !canTarget)
         {
             Reset();
             return;
         }
         var now = _clock.GetElapsedTime(0);
         bool manualActivity = readManualActivity();
-        UpdateRecenter(sample, now, manualActivity);
-        UpdateTarget(sample, now, manualActivity);
+        if (canRecenter)
+        {
+            UpdateRecenter(sample, now, manualActivity);
+        }
+        else
+        {
+            _idleSince = null;
+            Release(_recenterBinding, ref _recenterDown);
+        }
+
+        if (canTarget)
+        {
+            UpdateTarget(sample, now, manualActivity);
+        }
+        else
+        {
+            _targetMissingSince = _lastHud = _cycleSettleUntil = null;
+            _unreachable.Reset();
+            Release(_targetBinding, ref _targetDown);
+        }
     }
 
     private void UpdateRecenter(TurretSample sample, TimeSpan now, bool manualActivity)
@@ -61,10 +88,10 @@ public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> 
         if (activity) _idleSince = now;
         _idleSince ??= now;
         if (_recenterDown is { } started && (activity || now - started >= RecenterHold))
-            Release(ScanCodes.C, ref _recenterDown);
+            Release(_recenterBinding, ref _recenterDown);
         else if (_recenterDown is null && now - _idleSince.Value >= RecenterInterval)
         {
-            keyboard.KeyDown(ScanCodes.C);
+            _output.Set(_recenterBinding, true);
             _recenterDown = _idleSince = now;
         }
     }
@@ -72,7 +99,7 @@ public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> 
     private void UpdateTarget(TurretSample sample, TimeSpan now, bool manualActivity)
     {
         if (_targetDown is { } tapped && now - tapped >= TapLength)
-            Release(ScanCodes.D5, ref _targetDown);
+            Release(_targetBinding, ref _targetDown);
 
         var sight = sample.Sight;
         // A missed poll can bridge adjacent game frames. A menu or a long capture gap breaks the observation.
@@ -89,7 +116,7 @@ public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> 
             if (now - _targetMissingSince.Value >= ContactLossDelay &&
                 (_lastTargetTap is null || now - _lastTargetTap >= TargetRetryInterval))
             {
-                keyboard.KeyDown(ScanCodes.D5);
+                _output.Set(_targetBinding, true);
                 _targetDown = _lastTargetTap = now;
             }
             return;
@@ -105,8 +132,8 @@ public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> 
         var reason = _unreachable.Update(sample, now, manualActivity);
         if (reason != UnreachableReason.None && _targetDown is null)
         {
-            // In Star Citizen, key 5 cycles to the next hostile when a target is already selected.
-            keyboard.KeyDown(ScanCodes.D5);
+            // In Star Citizen, target nearest hostile also cycles to the next hostile when a target is selected.
+            _output.Set(_targetBinding, true);
             _targetDown = _lastTargetTap = _lastUnreachableCycleAt = now;
             _cycleSettleUntil = now + CycleSettleDuration;
             LastCycleReason = reason;
@@ -119,14 +146,14 @@ public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> 
         _gunnerWasActive = false;
         _idleSince = _targetMissingSince = _lastHud = _cycleSettleUntil = null;
         _unreachable.Reset();
-        try { Release(ScanCodes.C, ref _recenterDown); }
-        finally { Release(ScanCodes.D5, ref _targetDown); }
+        try { Release(_recenterBinding, ref _recenterDown); }
+        finally { Release(_targetBinding, ref _targetDown); }
     }
 
-    private void Release(ushort scanCode, ref TimeSpan? pressedAt)
+    private void Release(ActionBinding binding, ref TimeSpan? pressedAt)
     {
         if (!pressedAt.HasValue) return;
-        keyboard.KeyUp(scanCode);
+        _output.Set(binding, false);
         pressedAt = null;
     }
 }

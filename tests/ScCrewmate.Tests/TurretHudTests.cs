@@ -4,6 +4,7 @@ using ScCrewmate.Core;
 
 namespace ScCrewmate.Tests;
 
+[Trait("Category", "Fixtures")]
 public class TurretHudTests
 {
     [Theory]

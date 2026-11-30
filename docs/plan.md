@@ -14,7 +14,7 @@ work, and the order in which the features are built.
 | Walk forward | Agent | Local keyboard | Up Arrow toggles positive vJoy Y while on foot. |
 | Toggle gunner | Agent | Local keyboard | Left Arrow enables or disables tracking, green-ring firing and unreachable-target cycling together. The operator selects the target in the game. |
 | Cycle unreachable targets | Agent | Screen and gunner output | Tap 5 for the next hostile after sustained traverse-limit bars or a stuck slew. |
-| Diagnostic clip | Agent | Local keyboard | Right Arrow records 10 seconds of raw frames and per-frame detail. |
+| Diagnostic clip | SC Crewmate (Debug build) | Local keyboard | By default, Right Arrow records 10 seconds of raw frames and per-frame detail. |
 | Turret gate | Agent | Manual switch, later telemetry | Turret features act only while the alt sits in a turret. |
 | Position | Agent | Screen | Read the coordinates from the debug overlay, or send `/showlocation` and read the clipboard. Confirm which works on the current build first. |
 | Store terminals | Not yet assigned | Screen | Recognise the item and price text on a terminal and store it in SQLite. |
@@ -114,5 +114,5 @@ or health runs low, and switching features off on a seat-leave event.
 
 Automated firing and tracking on an account that plays largely unattended may breach the
 game's terms of service. Cloud Imperium Games has published no ruling on multiboxing, key
-repeating or this kind of automation. ScCrewmate uses plain screen capture and standard
+repeating or this kind of automation. SC Crewmate uses plain screen capture and standard
 input, and makes no attempt to conceal itself from anti-cheat software.

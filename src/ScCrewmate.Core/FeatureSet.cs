@@ -21,7 +21,7 @@ public sealed class FeatureSet
             throw new ArgumentException($"More than one feature has the id '{duplicateId.Key}'.", nameof(features));
         }
 
-        var duplicateKey = Features.GroupBy(f => f.Key).FirstOrDefault(g => g.Count() > 1);
+        var duplicateKey = Features.Where(f => f.Key.HasValue).GroupBy(f => f.Key).FirstOrDefault(g => g.Count() > 1);
         if (duplicateKey is not null)
         {
             throw new ArgumentException($"More than one feature uses the key '{duplicateKey.Key}'.", nameof(features));

@@ -7,7 +7,7 @@ namespace ScCrewmate.Windows;
 
 /// <summary>
 /// Feeds one vJoy virtual joystick. The vJoy driver must be installed, and the device must
-/// have the X and Y axes and at least as many buttons as <see cref="ControlMap"/> uses. Set
+/// provide the axes and buttons assigned in the control profile. Set
 /// those with the "Configure vJoy" program that the driver installs.
 /// </summary>
 public sealed class VJoyDevice : IJoystickOutput, IDisposable
@@ -35,8 +35,12 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
     }
 
     /// <param name="deviceId">The vJoy device number, from 1 to 16.</param>
-    public VJoyDevice(uint deviceId = 1)
+    /// <param name="requiredAxes">Axes that must exist on the device (defaults to <see cref="ControlMap"/> axes).</param>
+    /// <param name="requiredButtonCount">Minimum buttons that must exist on the device (defaults to <see cref="ControlMap.ButtonCount"/>).</param>
+    public VJoyDevice(uint deviceId = 1, IReadOnlyList<JoystickAxis>? requiredAxes = null, int? requiredButtonCount = null)
     {
+        if (deviceId is < 1 or > 16)
+            throw new ArgumentOutOfRangeException(nameof(deviceId), "Choose a vJoy device number from 1 to 16.");
         _id = deviceId;
 
         try
@@ -83,17 +87,21 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
 
         _buttonCount = GetVJDButtonNumber(_id);
 
-        var missingAxes = ControlMap.All
-            .Where(control => control.Axis is { } axis && !_axes.ContainsKey(axis))
-            .Select(control => control.Axis!.Value.ToString())
+        var expectedAxes = requiredAxes
+            ?? [.. ControlMap.All.Where(c => c.Axis is not null).Select(c => c.Axis!.Value).Distinct()];
+        var expectedButtons = requiredButtonCount ?? ControlMap.ButtonCount;
+
+        var missingAxes = expectedAxes
+            .Where(axis => !_axes.ContainsKey(axis))
+            .Select(axis => axis.ToString())
             .ToList();
-        if (missingAxes.Count > 0 || _buttonCount < ControlMap.ButtonCount)
+        if (missingAxes.Count > 0 || _buttonCount < expectedButtons)
         {
             RelinquishVJD(_id);
             throw new InvalidOperationException(
-                $"vJoy device {_id} needs the {string.Join(" and ", ControlMap.All.Where(c => c.Axis is not null).Select(c => c.Axis))} axes " +
-                $"and at least {ControlMap.ButtonCount} buttons. It has {_buttonCount} buttons" +
-                (missingAxes.Count > 0 ? $" and lacks the {string.Join(" and ", missingAxes)} axis." : ".") +
+                $"vJoy device {_id} needs the {string.Join(", ", expectedAxes)} axes " +
+                $"and at least {expectedButtons} button(s). It has {_buttonCount} button(s)" +
+                (missingAxes.Count > 0 ? $" and lacks the {string.Join(", ", missingAxes)} axis." : ".") +
                 " Change it in \"Configure vJoy\".");
         }
 

@@ -12,10 +12,13 @@ public readonly record struct TurretSample(TurretSight Sight, double StickX, dou
 
 /// <summary>The sole owner of the turret axes and fire button. Every press requires a fresh HUD reading.</summary>
 public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> readSight, Func<bool> gameFocused,
-    TrackingMode mode = TrackingMode.Production, TurretKeyboardControls? keyboardControls = null)
+    TrackingMode mode = TrackingMode.Production, TurretKeyboardControls? keyboardControls = null,
+    OutputBindings? outputs = null, IKeyboardOutput? keyboard = null, Func<bool>? keyboardFireAllowed = null)
 {
     private readonly Lock _sync = new();
     private readonly TurretController _controller = new();
+    private readonly OutputBindings _outputs = outputs ?? ControlBindings.Default.Outputs;
+    private readonly ActionOutput _actionOutput = new(joystick, keyboard);
     private bool _track, _autoFire;
     private bool _firing, _followingBrackets;
     private double _x, _y;
@@ -122,7 +125,8 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         }
         if (state == SteeringState.Neutral) ResetTracking();
         bool keepTrigger = _sight.GreenRing || holdThroughMiss;
-        bool fire = keepTrigger && _autoFire;
+        bool fireChannelAllowed = !_outputs.Fire.IsKeyboard || (keyboardFireAllowed?.Invoke() ?? true);
+        bool fire = keepTrigger && _autoFire && fireChannelAllowed;
         Apply(x, y, fire);
         var sample = new TurretSample(_sight, _x, _y == 0 ? 0 : -_y, _firing) { Steering = state };
         if (focused) keyboardControls?.Update(sample);
@@ -162,13 +166,14 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         if (_firing && !fire) SetFire(false);
         if (x != _x)
         {
-            joystick.SetAxis(JoystickAxis.X, x);
+            joystick.SetAxis(_outputs.TurretYaw.Axis, _outputs.TurretYaw.Apply(x));
             _x = x;
         }
         if (y != _y)
         {
             // Screen Y increases downward. Positive turret pitch raises the sight.
-            joystick.SetAxis(JoystickAxis.Y, y == 0 ? 0 : -y);
+            double pitch = y == 0 ? 0 : -y;
+            joystick.SetAxis(_outputs.TurretPitch.Axis, _outputs.TurretPitch.Apply(pitch));
             _y = y;
         }
         if (!_firing && fire) SetFire(true);
@@ -176,7 +181,7 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
 
     private void SetFire(bool fire)
     {
-        joystick.SetButton(ControlMap.Fire.Button!.Value, fire);
+        _actionOutput.Set(_outputs.Fire, fire);
         _firing = fire;
     }
 }

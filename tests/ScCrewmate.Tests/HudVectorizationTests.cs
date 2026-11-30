@@ -24,11 +24,15 @@ public class HudVectorizationTests
     public static TheoryData<string> Images()
     {
         var data = new TheoryData<string>();
-        foreach (var path in Directory.EnumerateFiles(FixtureDirectory(), "*.bmp").Order())
-            data.Add(Path.GetFileNameWithoutExtension(path));
+        var dir = FixtureDirectory();
+        if (Directory.Exists(dir))
+        {
+            foreach (var path in Directory.EnumerateFiles(dir, "*.bmp").Order())
+                data.Add(Path.GetFileNameWithoutExtension(path));
+            if (File.Exists(Path.Combine(dir, "green-close.bmp"))) data.Add("noisy:green-close");
+        }
         data.Add("noise:all");
         data.Add("noise:sparse");
-        data.Add("noisy:green-close");
         data.Add("blank");
         return data;
     }

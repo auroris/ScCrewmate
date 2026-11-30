@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to publish (for example 1.0.0 or 1.0.0-rc.1). Leave empty to bump the newest tag.'
+        required: false
+        default: ''
+      bump:
+        description: 'Version part to raise when version is empty.'
+        type: choice
+        options:
+          - patch
+          - minor
+        default: patch
+      test:
+        description: 'Run the test suite before publishing.'
+        type: boolean
+        default: true
+      dry-run:
+        description: 'Build, test, and upload the release archive as a workflow artifact without tagging or publishing.'
+        type: boolean
+        default: false
+      notes:
+        description: 'Optional Markdown notes shown above the generated list of changes in the GitHub release.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and release
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Choose version
+        id: version
+        uses: auroris/AurorisNet.Build/actions/version@main
+        with:
+          scheme: semver
+          version: ${{ inputs.version }}
+          bump: ${{ inputs.bump }}
+          dry-run: ${{ inputs.dry-run }}
+
+      - name: Set up .NET 11
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Restore solution
+        run: dotnet restore ScCrewmate.slnx
+
+      - name: Run unit tests
+        if: inputs.test
+        run: dotnet test tests/ScCrewmate.Tests/ScCrewmate.Tests.csproj -c Release --filter "Category!=Fixtures"
+
+      - name: Publish Release and Debug executables side by side
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'sc-release'
+          $debugStage = Join-Path $env:RUNNER_TEMP 'sc-debug'
+          $zipPath = "artifacts/SC-Crewmate-$env:RELEASE_VERSION-win-x64.zip"
+
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          foreach ($configuration in 'Release', 'Debug') {
+            $destination = if ($configuration -eq 'Release') { $stage } else { $debugStage }
+            $symbols = if ($configuration -eq 'Release') { 'none' } else { 'embedded' }
+            dotnet publish src/ScCrewmate.Agent/ScCrewmate.Agent.csproj `
+              -c $configuration -r win-x64 --no-self-contained `
+              -p:PublishSingleFile=true -p:DebugType=$symbols `
+              -p:ContinuousIntegrationBuild=true -p:Version=$env:RELEASE_VERSION -o $destination
+            if ($LASTEXITCODE -ne 0) { throw "$configuration publish failed." }
+          }
+
+          Copy-Item "$debugStage/crewmate-debug.exe" $stage
+          Copy-Item LICENSE "$stage/LICENSE"
+          Copy-Item README.md "$stage/README.md"
+
+          # Copy the notices from the versions that supplied the packaged native libraries.
+          $restore = Get-Content src/ScCrewmate.Windows/obj/project.assets.json -Raw | ConvertFrom-Json -AsHashtable
+          $packageRoot = $restore.project.restore.packagesPath
+          foreach ($package in $restore.libraries.Values | Where-Object { $_.path -match '^microsoft\.(ai\.directml|ml\.onnxruntime\.(directml|managed))/' }) {
+            if ($package.path -like 'microsoft.ai.directml/*') {
+              Copy-Item -LiteralPath (Join-Path $packageRoot $package.path 'bin/x64-win/DirectML.dll') -Destination $stage
+            }
+            $notices = Join-Path "$stage/licenses" $package.path
+            New-Item -ItemType Directory -Force -Path $notices | Out-Null
+            foreach ($file in $package.files -match '^(LICENSE[^/]*|ThirdPartyNotices\.txt)$') {
+              Copy-Item -LiteralPath (Join-Path $packageRoot $package.path $file) -Destination $notices
+            }
+          }
+
+          # A shared profile includes the Debug shortcut. Release ignores it.
+          & "$stage/crewmate-debug.exe" --write-controls "$stage/controls.example.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to generate controls.example.json.' }
+
+          $files = Get-ChildItem -LiteralPath $stage | Where-Object Extension -NotIn '.lib', '.pdb'
+          Compress-Archive -LiteralPath $files.FullName -DestinationPath $zipPath -Force
+          $unpacked = Join-Path $env:RUNNER_TEMP 'sc-unpacked'
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $unpacked
+          foreach ($asset in 'models/hud-yolo11n-crop512.onnx', 'onnxruntime.dll', 'DirectML.dll') {
+            if (!(Test-Path -LiteralPath (Join-Path $unpacked $asset) -PathType Leaf)) { throw "Missing packaged file: $asset" }
+          }
+          foreach ($exe in 'crewmate.exe', 'crewmate-debug.exe') {
+            $profile = Join-Path $env:RUNNER_TEMP "$exe.json"
+            & "$unpacked/$exe" --controls-file "$unpacked/controls.example.json" --write-controls $profile
+            if ($LASTEXITCODE -ne 0) { throw "$exe could not load the packaged controls." }
+            $clipKey = (Get-Content -Raw $profile | ConvertFrom-Json).inputs.dumpClip
+            if (($exe -eq 'crewmate-debug.exe' -and $clipKey -ne 'Right') -or
+                ($exe -eq 'crewmate.exe' -and $null -ne $clipKey)) { throw "$exe has the wrong clip binding." }
+          }
+          Write-Host "Packaged $zipPath ($((Get-Item $zipPath).Length) bytes)"
+
+      - name: Publish GitHub release
+        uses: auroris/AurorisNet.Build/actions/publish@main
+        with:
+          versions: ${{ steps.version.outputs.versions }}
+          packages: artifacts/packages
+          assets: artifacts/SC-Crewmate-${{ steps.version.outputs.version }}-win-x64.zip
+          notes: ${{ inputs.notes }}
+          dry-run: ${{ inputs.dry-run }}

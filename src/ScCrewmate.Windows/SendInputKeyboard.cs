@@ -12,6 +12,7 @@ public sealed class SendInputKeyboard : IKeyboardOutput
 {
     internal static readonly nuint EventTag = 0x53430000u ^ (uint)Environment.ProcessId;
     private const uint INPUT_KEYBOARD = 1;
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_SCANCODE = 0x0008;
 
@@ -21,6 +22,11 @@ public sealed class SendInputKeyboard : IKeyboardOutput
 
     private static void Send(ushort scanCode, uint flags)
     {
+        if ((scanCode & 0xFF00) == 0xE000)
+        {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+            scanCode &= 0x00FF;
+        }
         var input = new INPUT
         {
             type = INPUT_KEYBOARD,

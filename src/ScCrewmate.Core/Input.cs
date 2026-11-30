@@ -3,11 +3,11 @@ namespace ScCrewmate.Core;
 /// <summary>One key press or release seen by the keyboard listener.</summary>
 /// <param name="VirtualKey">Windows virtual-key code.</param>
 /// <param name="IsDown">True for a press, false for a release.</param>
-/// <param name="IsInjected">True when software produced the event, including ScCrewmate itself.</param>
+/// <param name="IsInjected">True when software produced the event, including input forwarded by Moonlight.</param>
 /// <param name="AltDown">True when an Alt key was held.</param>
 public readonly record struct KeyEvent(int VirtualKey, bool IsDown, bool IsInjected = false, bool AltDown = false);
 
-/// <summary>Windows virtual-key codes for the keys ScCrewmate listens for.</summary>
+/// <summary>Windows virtual-key codes for the keys SC Crewmate listens for.</summary>
 public static class VirtualKeys
 {
     public const int Enter = 0x0D;
@@ -22,7 +22,7 @@ public static class VirtualKeys
     public const int W = 0x57;
 }
 
-/// <summary>Keyboard scan codes for the keys ScCrewmate presses. Games read scan codes.</summary>
+/// <summary>Keyboard scan codes for the keys SC Crewmate presses. Games read scan codes.</summary>
 public static class ScanCodes
 {
     public const ushort C = 0x2E;

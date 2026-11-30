@@ -36,7 +36,7 @@ public sealed class KeyboardHook : IDisposable
         _callback = Callback;
         if (monitorControlActivity) _mouseCallback = MouseCallback;
         _ = Task.Run(DispatchAsync);
-        _thread = new Thread(RunHook) { IsBackground = true, Name = "ScCrewmate keyboard hook" };
+        _thread = new Thread(RunHook) { IsBackground = true, Name = "SC Crewmate keyboard hook" };
         _thread.Start();
         _ready.Wait();
         if (_startError != 0)
@@ -114,7 +114,11 @@ public sealed class KeyboardHook : IDisposable
         {
             var data = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
             var isDown = wParam is WM_KEYDOWN or WM_SYSKEYDOWN;
-            if (_mouseCallback is not null && ((data.flags & LLKHF_INJECTED) == 0 || data.dwExtraInfo != SendInputKeyboard.EventTag))
+            // The agent can send the same key the operator uses as a hotkey or types in chat.
+            // Moonlight also injects key events, but only this process sets EventTag.
+            if ((data.flags & LLKHF_INJECTED) != 0 && data.dwExtraInfo == SendInputKeyboard.EventTag)
+                return CallNextHookEx(0, code, wParam, lParam);
+            if (_mouseCallback is not null)
                 RecordButton((int)data.vkCode, isDown);
             _events.Writer.TryWrite(new KeyEvent(
                 (int)data.vkCode,

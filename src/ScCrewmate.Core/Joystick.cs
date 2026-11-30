@@ -30,9 +30,11 @@ public interface IJoystickOutput
 /// One game function and the joystick control that operates it. Exactly one of
 /// <see cref="Axis"/> and <see cref="Button"/> is set.
 /// </summary>
-public sealed record GameControl(string Id, string Name, JoystickAxis? Axis = null, int? Button = null)
+public sealed record GameControl(string Id, string Name, JoystickAxis? Axis = null, int? Button = null, double Direction = 1)
 {
-    public string Describe() => Axis is { } axis ? $"{axis} axis" : $"button {Button}";
+    public string Describe() => Axis is { } axis
+        ? (Direction < 0 ? $"{axis} axis (-)" : $"{axis} axis")
+        : $"button {Button}";
 }
 
 /// <summary>
@@ -71,19 +73,21 @@ public static class JoystickMath
 /// Operates one control at a time so the game's keybinding screen can capture it. Select a
 /// binding in the game during the countdown; the control then moves and the game records it.
 /// </summary>
-public sealed class BindingHelper(IJoystickOutput joystick, TextWriter output, Func<TimeSpan, Task>? delay = null)
+public sealed class BindingHelper(IJoystickOutput joystick, TextWriter output, Func<TimeSpan, Task>? delay = null,
+    IReadOnlyList<GameControl>? controls = null)
 {
     public static readonly TimeSpan Countdown = TimeSpan.FromSeconds(5);
     public static readonly TimeSpan PulseLength = TimeSpan.FromSeconds(1);
 
     private readonly Func<TimeSpan, Task> _delay = delay ?? Task.Delay;
+    public IReadOnlyList<GameControl> Controls { get; } = controls ?? ControlMap.All;
 
     public void List()
     {
-        for (var i = 0; i < ControlMap.All.Count; i++)
+        for (var i = 0; i < Controls.Count; i++)
         {
-            var control = ControlMap.All[i];
-            output.WriteLine($"  [{i + 1}] {control.Name,-26} {control.Describe()}");
+            var control = Controls[i];
+            output.WriteLine($"  [{i + 1}] {control.Name,-32} {control.Describe()}");
         }
     }
 
@@ -99,7 +103,7 @@ public sealed class BindingHelper(IJoystickOutput joystick, TextWriter output, F
         {
             if (control.Axis is { } axis)
             {
-                joystick.SetAxis(axis, 1);
+                joystick.SetAxis(axis, control.Direction < 0 ? -1 : 1);
             }
             else
             {

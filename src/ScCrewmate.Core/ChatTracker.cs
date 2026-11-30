@@ -5,7 +5,8 @@ namespace ScCrewmate.Core;
 /// closes it, so the tracker watches those keys in the game windows. Each window title has
 /// its own state, which keeps the primary game and the Moonlight window apart.
 /// </summary>
-public sealed class ChatTracker(IForegroundWindow foreground, WindowMatcher windows, bool acceptInjectedKeys = false)
+public sealed class ChatTracker(IForegroundWindow foreground, WindowMatcher windows, bool acceptInjectedKeys = false,
+    int? toggleKey = VirtualKeys.Enter, int? closeKey = VirtualKeys.Escape)
 {
     private readonly Lock _sync = new();
     private readonly HashSet<string> _open = new(StringComparer.OrdinalIgnoreCase);
@@ -29,7 +30,9 @@ public sealed class ChatTracker(IForegroundWindow foreground, WindowMatcher wind
 
     public void OnKey(KeyEvent key)
     {
-        if (key.VirtualKey is not (VirtualKeys.Enter or VirtualKeys.Escape) || (key.IsInjected && !acceptInjectedKeys))
+        bool isToggle = toggleKey.HasValue && key.VirtualKey == toggleKey.Value;
+        bool isClose = closeKey.HasValue && key.VirtualKey == closeKey.Value;
+        if ((!isToggle && !isClose) || (key.IsInjected && !acceptInjectedKeys))
         {
             return;
         }
@@ -50,7 +53,7 @@ public sealed class ChatTracker(IForegroundWindow foreground, WindowMatcher wind
             }
 
             // Alt+Enter switches between windowed and full screen and leaves chat alone.
-            if (key.VirtualKey == VirtualKeys.Enter && key.AltDown)
+            if (key.VirtualKey == VirtualKeys.Enter && isToggle && key.AltDown)
             {
                 return;
             }
@@ -61,7 +64,7 @@ public sealed class ChatTracker(IForegroundWindow foreground, WindowMatcher wind
                 return;
             }
 
-            changed = key.VirtualKey == VirtualKeys.Enter && !_open.Contains(title)
+            changed = isToggle && !_open.Contains(title)
                 ? _open.Add(title)
                 : _open.Remove(title);
         }

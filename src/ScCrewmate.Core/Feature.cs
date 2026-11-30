@@ -8,11 +8,11 @@ namespace ScCrewmate.Core;
 /// <param name="name">Description shown in the console.</param>
 /// <param name="requiresTurret">The feature acts only while the character sits in a turret.</param>
 /// <param name="implemented">False while the feature is a planned placeholder.</param>
-public sealed class Feature(string id, char key, string name, bool requiresTurret = false, bool implemented = false)
+public sealed class Feature(string id, char? key, string name, bool requiresTurret = false, bool implemented = false)
 {
     public string Id { get; } = id;
 
-    public char Key { get; } = char.ToLowerInvariant(key);
+    public char? Key { get; } = key is { } value ? char.ToLowerInvariant(value) : null;
 
     public string Name { get; } = name;
 

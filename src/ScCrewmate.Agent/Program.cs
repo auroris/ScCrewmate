@@ -3,17 +3,79 @@ using ScCrewmate.Agent;
 using ScCrewmate.Core;
 using ScCrewmate.Windows;
 
-// The agent runs on the alt PC, beside the game client that sits in the turret.
+#if DEBUG
+const bool DiagnosticsBuild = true;
+#else
+const bool DiagnosticsBuild = false;
+#endif
+
+// The agent runs beside the Star Citizen client that sits in the turret.
 var bindMode = args.Contains("--bind");
-var trackingMode = args.Contains("--debug") ? TrackingMode.Debug : TrackingMode.Production;
-var recordRaw = args.Contains("--record-raw");
-var options = new CommandLine([.. args.Where(arg => arg is not ("--bind" or "--debug" or "--record-raw"))]);
+var debugTrackingFlag = args.Contains("--debug");
+var recordRaw = DiagnosticsBuild && args.Contains("--record-raw");
+if (!DiagnosticsBuild && (debugTrackingFlag || args.Contains("--record-raw")))
+{
+    Console.Error.WriteLine("Use crewmate-debug.exe for --debug or --record-raw.");
+    return 1;
+}
+
+CommandLine options;
+try
+{
+    options = new CommandLine([.. args.Where(arg => arg is not ("--bind" or "--debug" or "--record-raw"))]);
+}
+catch (ArgumentException error)
+{
+    Console.Error.WriteLine(error.Message);
+    return 1;
+}
+
+var trackingMode = DiagnosticsBuild && debugTrackingFlag ? TrackingMode.Debug : TrackingMode.Production;
 var gameWindow = WindowMatcher.Parse(options.Get("game-window", "Star Citizen"));
 if (options.Get("controls", "vjoy").ToLowerInvariant() != "vjoy")
 {
     Console.Error.WriteLine("Local walking and turret controls require vJoy. Use --controls vjoy or omit the option.");
     return 1;
 }
+
+string? requestedControlsFile = options.Get("controls-file");
+string? controlsFilePath = requestedControlsFile ?? FindDefaultControlsFile();
+ControlBindings controls = DiagnosticsBuild ? ControlBindings.Default : ControlBindings.DefaultRelease;
+if (controlsFilePath is not null)
+{
+    if (!File.Exists(controlsFilePath))
+    {
+        Console.Error.WriteLine($"Controls file not found: {controlsFilePath}");
+        return 1;
+    }
+    try
+    {
+        controls = ControlBindings.LoadFile(controlsFilePath, allowDumpClip: DiagnosticsBuild);
+    }
+    catch (Exception error) when (error is IOException or UnauthorizedAccessException or FormatException or System.Text.Json.JsonException)
+    {
+        Console.Error.WriteLine($"Failed to load controls file '{controlsFilePath}': {error.Message}");
+        return 1;
+    }
+}
+
+if (options.Get("write-controls") is { } writeControlsPath)
+{
+    try
+    {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(writeControlsPath));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllText(writeControlsPath, controls.ToJson(includeDumpClip: DiagnosticsBuild) + Environment.NewLine);
+        Console.WriteLine($"Wrote controls configuration to {Path.GetFullPath(writeControlsPath)}");
+        return 0;
+    }
+    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"Cannot write controls file '{writeControlsPath}': {error.Message}");
+        return 1;
+    }
+}
+
 TargetMarkerColor? targetColor = null;
 switch (options.Get("target-color", "red").ToLowerInvariant())
 {
@@ -93,8 +155,14 @@ if (!bindMode && detectionMode != HudDetectionMode.RulesOnly)
 using var neuralDetectorLifetime = neuralDetector;
 
 VJoyDevice joystick;
-try { joystick = new VJoyDevice((uint)options.Get("vjoy-device", 1)); }
-catch (InvalidOperationException error)
+try
+{
+    joystick = new VJoyDevice(
+        (uint)options.Get("vjoy-device", 1),
+        controls.RequiredVJoyAxes(),
+        controls.RequiredVJoyButtonCount());
+}
+catch (Exception error) when (error is InvalidOperationException or ArgumentException)
 {
     Console.Error.WriteLine(error.Message);
     return 1;
@@ -102,7 +170,8 @@ catch (InvalidOperationException error)
 using var joystickLifetime = joystick;
 if (bindMode)
 {
-    await RunBindingHelperAsync(new BindingHelper(joystick, Console.Out));
+    var helper = new BindingHelper(joystick, Console.Out, controls: controls.VJoyControlsForBindingHelper());
+    await RunBindingHelperAsync(helper);
     return 0;
 }
 
@@ -124,35 +193,65 @@ bool GameWindowVisible()
 using var capture = new TurretCapture(gameWindow, targetColor, neuralDetector, detectionMode);
 using var hook = new KeyboardHook(monitorControlActivity: true);
 // Moonlight can deliver the operator's keystrokes as injected input on the alt PC.
-var chat = new ChatTracker(foreground, gameWindow, acceptInjectedKeys: true);
+var chat = new ChatTracker(foreground, gameWindow, acceptInjectedKeys: true,
+    controls.Inputs.ChatToggle, controls.Inputs.ChatClose);
 var keyboard = new SendInputKeyboard();
-// Synthetic keyboard taps (5/C) only fire when Star Citizen has focus and chat is closed.
-var turretKeys = new TurretKeyboardControls(keyboard, hook.ReadControlActivity,
-    () => GameFocused() && !chat.IsOpenInForeground);
-// vJoy turret steering/firing continues while Star Citizen is open and not minimized (even when tasked out).
-var gunner = new TurretGunner(joystick, capture.Read, GameWindowVisible, trackingMode, turretKeys);
+bool KeyboardOutputAllowed() => GameFocused() && !chat.IsOpenInForeground;
+// Keyboard outputs require game focus and closed chat; vJoy outputs work whenever Star Citizen is visible.
+var turretKeys = new TurretKeyboardControls(
+    keyboard,
+    hook.ReadControlActivity,
+    KeyboardOutputAllowed,
+    joystick: joystick,
+    outputs: controls.Outputs,
+    vjoyOutputAllowed: GameWindowVisible);
+var gunner = new TurretGunner(
+    joystick,
+    capture.Read,
+    GameWindowVisible,
+    trackingMode,
+    turretKeys,
+    controls.Outputs,
+    keyboard,
+    KeyboardOutputAllowed);
 // Hotkeys require Star Citizen focus, while vJoy autorun stays active as long as the game window is open.
-var local = new LocalAgentControls(joystick, gunner, GameFocused, turretKeys, keepRunning: GameWindowOpen, chat: chat);
+var local = new LocalAgentControls(
+    joystick,
+    gunner,
+    GameFocused,
+    turretKeys,
+    keepRunning: GameWindowOpen,
+    chat: chat,
+    bindings: controls,
+    keyboard: keyboard);
 hook.KeyChanged += local.OnKey;
 hook.HandlerFailed += error => Console.Error.WriteLine($"Local controls: {error.Message}");
 
-var title = $"ScCrewmate agent (alt PC), local vJoy controls{Environment.NewLine}Game keys: Up Arrow toggles walking, WASD cancels walking, Left Arrow toggles the gunner, Right Arrow dumps 10s raw video + logs.";
-title += $"{Environment.NewLine}Detector: {detectorSummary}";
-if (targetColor.HasValue) title += $"{Environment.NewLine}Selected marker color: {targetColor}";
+var title = BuildBanner(controls, detectorSummary, targetColor, controlsFilePath);
+#if DEBUG
 var logFolder = RunLogFolder();
 var logPath = Path.Combine(logFolder, $"turret-{DateTime.UtcNow:yyyyMMdd-HHmmss-fffffff}Z-{trackingMode.ToString().ToLowerInvariant()}.csv");
 title += $"{Environment.NewLine}Turret log: {logPath}";
 await using var screenshots = new TrackingLossScreenshots(Path.ChangeExtension(logPath, null), capture.TakeFrame,
     PngScreenshot.Save, detectorSummary, recordRaw);
-local.ClipDumpRequested += () => screenshots.TriggerBurst();
-local.Features.ActiveChanged += (feature, active) =>
+if (controls.Inputs.DumpClip is { } clipVk)
 {
-    if (feature == local.DumpClip && !active)
-        screenshots.StopBurst();
-};
-local.Features.SetStatus(local.DumpClip, "ready (Right Arrow)");
+    var clipKeyName = KeyCatalog.FormatVirtualKey(clipVk);
+    local.ClipDumpRequested += () => screenshots.TriggerBurst();
+    local.Features.ActiveChanged += (feature, active) =>
+    {
+        if (feature == local.DumpClip && !active)
+            screenshots.StopBurst();
+    };
+    local.Features.SetStatus(local.DumpClip, $"ready ({clipKeyName})");
+}
 var errorLogPath = Path.ChangeExtension(logPath, null) + "-errors.log";
 capture.NeuralDetectorFailed += error => TryLogError("YOLO detector failed; HUD reader switched to rules", error);
+#else
+TrackingLossScreenshots? screenshots = null;
+capture.NeuralDetectorFailed += error => Console.Error.WriteLine($"YOLO detector failed; HUD reader switched to rules: {error.Message}");
+#endif
+
 using var shutdown = new CancellationTokenSource();
 using var quitConsole = new CancellationTokenSource();
 using var pollingStopped = new ManualResetEventSlim();
@@ -166,7 +265,7 @@ ConsoleCancelEventHandler stopOnInterrupt = (_, e) =>
 };
 Console.CancelKeyPress += stopOnInterrupt;
 // Closing the console window (SIGHUP) or a Windows shutdown (SIGTERM) ends the process soon after
-// the handler returns, so release outputs first and give the polling loop a moment to close its log.
+// the handler returns, so release outputs first and give the polling loop a moment to finish cleanly.
 using var onClose = PosixSignalRegistration.Create(PosixSignal.SIGHUP, OnTerminate);
 using var onTerminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnTerminate);
 // A crash on any thread must not leave the stick deflected, the trigger held or a key down.
@@ -180,7 +279,7 @@ AppDomain.CurrentDomain.UnhandledException += (_, e) =>
 var polling = Task.Run(() => ReadTurretAsync(gunner, screenshots, shutdown.Token));
 try
 {
-    new FeatureConsole(title, local.Features, Console.Out, local.Seat).RunOnSystemConsole(quitConsole.Token);
+    new FeatureConsole(title, local.Features, Console.Out, local.Seat, controls.Console).RunOnSystemConsole(quitConsole.Token);
 }
 finally
 {
@@ -217,7 +316,7 @@ void StopOutputs()
 void ReleaseOutputsNow()
 {
     try { joystick.Reset(); } catch (Exception) { }
-    foreach (var scanCode in new[] { ScanCodes.C, ScanCodes.D5 })
+    foreach (var scanCode in controls.KeyboardScanCodes())
     {
         try { keyboard.KeyUp(scanCode); } catch (Exception) { }
     }
@@ -225,14 +324,53 @@ void ReleaseOutputsNow()
 
 void TryLogError(string context, Exception? error)
 {
+#if DEBUG
     try
     {
         Directory.CreateDirectory(logFolder);
         File.AppendAllText(errorLogPath, $"{DateTime.UtcNow:O} {context}{Environment.NewLine}{error}{Environment.NewLine}{Environment.NewLine}");
     }
     catch (Exception) { }
+#else
+    if (error is not null)
+        Console.Error.WriteLine($"{context}: {error.Message}");
+#endif
 }
 
+static string BuildBanner(ControlBindings bindings, string detector, TargetMarkerColor? color, string? controlsPath)
+{
+    List<string> keyHints = [];
+    if (bindings.Inputs.ToggleWalk is { } walkVk)
+        keyHints.Add($"{KeyCatalog.FormatVirtualKey(walkVk)} toggles walking");
+    if (bindings.Inputs.WalkCancel.Count > 0)
+        keyHints.Add($"{string.Join("/", bindings.Inputs.WalkCancel.Select(KeyCatalog.FormatVirtualKey))} cancels walking");
+    if (bindings.Inputs.ToggleGunner is { } gunnerVk)
+        keyHints.Add($"{KeyCatalog.FormatVirtualKey(gunnerVk)} toggles gunner");
+    if (DiagnosticsBuild && bindings.Inputs.DumpClip is { } clipVk)
+        keyHints.Add($"{KeyCatalog.FormatVirtualKey(clipVk)} dumps 10s diagnostic clip");
+
+    var header = DiagnosticsBuild ? "SC Crewmate (Debug build)" : "SC Crewmate";
+    var lines = new List<string> { header };
+    if (keyHints.Count > 0)
+        lines.Add($"Game keys: {string.Join(", ", keyHints)}.");
+    lines.Add($"Detector: {detector}");
+    if (color.HasValue)
+        lines.Add($"Selected marker color: {color}");
+    if (controlsPath is not null)
+        lines.Add($"Controls: {controlsPath}");
+    return string.Join(Environment.NewLine, lines);
+}
+
+static string? FindDefaultControlsFile()
+{
+    string besideExe = Path.Combine(AppContext.BaseDirectory, "controls.json");
+    if (File.Exists(besideExe)) return besideExe;
+    string inCwd = Path.Combine(Environment.CurrentDirectory, "controls.json");
+    if (File.Exists(inCwd)) return inCwd;
+    return null;
+}
+
+#if DEBUG
 static string RunLogFolder()
 {
     foreach (var start in new[] { AppContext.BaseDirectory, Environment.CurrentDirectory })
@@ -245,8 +383,9 @@ static string RunLogFolder()
     }
     return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScCrewmate", "logs");
 }
+#endif
 
-async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots screenshots, CancellationToken stop)
+async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots? diagnosticScreenshots, CancellationToken stop)
 {
     using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(16));
     StreamWriter? logFile = null;
@@ -256,6 +395,7 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
     int repeats = 0;
     try
     {
+#if DEBUG
         try
         {
             Directory.CreateDirectory(logFolder);
@@ -266,47 +406,53 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
         {
             Console.Error.WriteLine($"Cannot open turret log {logPath}: {error.Message}");
         }
+#endif
         while (await timer.WaitForNextTickAsync(stop))
         {
             TurretSample sample;
             bool gunnerActive = local.Features.IsActive(local.Track) || local.Features.IsActive(local.Fire);
-            if (gunnerWasActive && !gunnerActive) screenshots.ResetTracking();
+            if (gunnerWasActive && !gunnerActive) diagnosticScreenshots?.ResetTracking();
             gunnerWasActive = gunnerActive;
             try
             {
                 local.Tick();
                 sample = controller.Update();
-                // Allow Right-Arrow burst capture even while the gunner is turned off.
-                if (!gunnerActive && sample.Sight.CapturedAt is null && screenshots.IsBurstActive && GameWindowVisible())
+                // Allow burst capture even while the gunner is turned off (Debug build only).
+                if (!gunnerActive && sample.Sight.CapturedAt is null &&
+                    diagnosticScreenshots is { IsBurstActive: true } && GameWindowVisible())
                     sample = new TurretSample(capture.Read(), 0, 0, false);
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
-                // The gunner has already centered the stick, released the trigger and the 5/C keys.
+                // The gunner has already centered the stick, released the trigger and active keys.
                 // Report the failure and try again on the next tick instead of ending the loop.
                 ReportLoopError(error);
                 continue;
             }
+            bool burstActive = diagnosticScreenshots?.IsBurstActive ?? false;
             // The controller skips Read when the modes are off or the game window is minimized/closed.
-            if (sample.Sight.CapturedAt is null && ((!gunnerActive && !screenshots.IsBurstActive) || !GameWindowVisible()))
+            if (sample.Sight.CapturedAt is null && ((!gunnerActive && !burstActive) || !GameWindowVisible()))
             {
                 capture.Stop();
-                screenshots.ResetTracking();
+                diagnosticScreenshots?.ResetTracking();
             }
-            try
+            if (log is not null || diagnosticScreenshots is not null)
             {
-                var burstExtra = new BurstExtraInfo(
-                    gunnerActive,
-                    turretKeys.UnreachableCycleCount,
-                    turretKeys.RecentCycleReason,
-                    turretKeys.IsSettlingAfterCycle);
-                long? frameNumber = log?.Record(sample);
-                screenshots.Record(frameNumber, sample, burstExtra);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                Console.Error.WriteLine($"Cannot write turret log {logPath}: {error.Message}");
-                log = null;
+                try
+                {
+                    var burstExtra = new BurstExtraInfo(
+                        gunnerActive,
+                        turretKeys.UnreachableCycleCount,
+                        turretKeys.RecentCycleReason,
+                        turretKeys.IsSettlingAfterCycle);
+                    long? frameNumber = log?.Record(sample);
+                    diagnosticScreenshots?.Record(frameNumber, sample, burstExtra);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    Console.Error.WriteLine($"Cannot write turret log: {error.Message}");
+                    log = null;
+                }
             }
             try
             {
@@ -339,29 +485,36 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
             lastError = key;
             repeats = 0;
         }
+#if DEBUG
         string status = $"error: {error.Message}{(repeats > 0 ? $" (x{repeats + 1})" : "")} - see {Path.GetFileName(errorLogPath)}";
+#else
+        string status = $"error: {error.Message}{(repeats > 0 ? $" (x{repeats + 1})" : "")}";
+#endif
         local.Features.SetStatus(local.Track, local.Features.IsActive(local.Track) ? status : null);
         local.Features.SetStatus(local.Fire, local.Features.IsActive(local.Fire) ? status : null);
     }
 
     void UpdateStatus(TurretSample sample)
     {
-        screenshots.PollBurstExpiration();
-        if (screenshots.IsBurstActive)
+        if (diagnosticScreenshots is not null && controls.Inputs.DumpClip is { } clipVk)
         {
-            int secsLeft = Math.Max(1, (int)Math.Ceiling(screenshots.BurstRemaining.TotalSeconds));
-            local.Features.SetStatus(local.DumpClip, $"RECORDING clip-{screenshots.ActiveBurstClip:D2} ({secsLeft}s left)");
-        }
-        else
-        {
-            if (local.DumpClip.Enabled)
-                local.Features.SetEnabled(local.DumpClip, false);
-            var dumpStatus = screenshots.IsBurstSaving
-                ? $"SAVING clip-{screenshots.SavingBurstClip:D2} to disk..."
-                : screenshots.CompletedBurstClips > 0
-                    ? $"saved {screenshots.CompletedBurstClips} clip(s) (last: {screenshots.LastBurstClipName})"
-                    : "ready (Right Arrow)";
-            local.Features.SetStatus(local.DumpClip, dumpStatus);
+            diagnosticScreenshots.PollBurstExpiration();
+            if (diagnosticScreenshots.IsBurstActive)
+            {
+                int secsLeft = Math.Max(1, (int)Math.Ceiling(diagnosticScreenshots.BurstRemaining.TotalSeconds));
+                local.Features.SetStatus(local.DumpClip, $"RECORDING clip-{diagnosticScreenshots.ActiveBurstClip:D2} ({secsLeft}s left)");
+            }
+            else
+            {
+                if (local.DumpClip.Enabled)
+                    local.Features.SetEnabled(local.DumpClip, false);
+                var dumpStatus = diagnosticScreenshots.IsBurstSaving
+                    ? $"SAVING clip-{diagnosticScreenshots.SavingBurstClip:D2} to disk..."
+                    : diagnosticScreenshots.CompletedBurstClips > 0
+                        ? $"saved {diagnosticScreenshots.CompletedBurstClips} clip(s) (last: {diagnosticScreenshots.LastBurstClipName})"
+                        : $"ready ({KeyCatalog.FormatVirtualKey(clipVk)})";
+                local.Features.SetStatus(local.DumpClip, dumpStatus);
+            }
         }
         var (cue, firing) = controller.Status;
         var neuralTag = sample.Sight.NeuralDetection ? " [YOLO]" : "";
@@ -370,7 +523,7 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
         {
             TargetCue.DirectionArrow => $"following arrow{neuralTag}{limitTag}",
             TargetCue.Brackets => $"tracking brackets{neuralTag}{limitTag}",
-            TargetCue.LockReticle => $"tracking green lock{limitTag}",
+            TargetCue.LockReticle => $"tracking green lock{neuralTag}{limitTag}",
             TargetCue.Predicted => $"following nameplate prediction{limitTag}",
             _ => sample.Steering switch
             {
@@ -379,7 +532,12 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
                 _ => sample.Sight.SightLimitReached ? "at traverse limit" : "waiting for selected target",
             },
         };
-        if (capture.NeuralDisabled) tracking += " [rules only: YOLO failed, see errors log]";
+        if (capture.NeuralDisabled)
+        {
+            tracking += DiagnosticsBuild
+                ? " [rules only: YOLO failed, see errors log]"
+                : " [rules only: YOLO failed]";
+        }
         local.Features.SetStatus(local.Track, local.Features.IsActive(local.Track) ? tracking : null);
         local.Features.SetStatus(local.Fire, local.Features.IsActive(local.Fire)
             ? (firing ? "FIRING" : "holding fire") : null);
@@ -410,16 +568,16 @@ static async Task RunBindingHelperAsync(BindingHelper helper)
         Console.WriteLine("  Type a number, then select that binding in the game before the countdown ends.");
         Console.WriteLine("  [Q] Quit");
 
-        var key = Console.IsInputRedirected ? (char)Math.Max(Console.Read(), 0) : Console.ReadKey(intercept: true).KeyChar;
-        if (key is 'q' or 'Q' or '\0')
+        int key = Console.IsInputRedirected ? Console.Read() : Console.ReadKey(intercept: true).KeyChar;
+        if (key is < 0 or 'q' or 'Q')
         {
             return;
         }
 
         var index = key - '1';
-        if (index >= 0 && index < ControlMap.All.Count)
+        if (index >= 0 && index < helper.Controls.Count)
         {
-            await helper.PulseAsync(ControlMap.All[index]);
+            await helper.PulseAsync(helper.Controls[index]);
         }
     }
 }

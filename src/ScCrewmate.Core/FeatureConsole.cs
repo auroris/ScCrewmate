@@ -3,11 +3,10 @@ namespace ScCrewmate.Core;
 /// <summary>
 /// A text console that lists a role's features and toggles them with single key presses.
 /// </summary>
-public sealed class FeatureConsole(string title, FeatureSet features, TextWriter output, ManualSeatGate? turretSwitch = null)
+public sealed class FeatureConsole(string title, FeatureSet features, TextWriter output, ManualSeatGate? turretSwitch = null,
+    ConsoleBindings? bindings = null)
 {
-    public const char TurretKey = 't';
-    public const char KillKey = 'k';
-    public const char QuitKey = 'q';
+    private readonly ConsoleBindings _keys = bindings ?? new();
 
     private string? _notice;
 
@@ -20,7 +19,7 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
 
         if (turretSwitch is not null)
         {
-            output.WriteLine($"  [T] {"In turret (manual switch)".PadRight(width)}  {(turretSwitch.InTurret ? "YES" : "no")}");
+            output.WriteLine($"  [{_keys.Seat}] {"In turret (manual switch)".PadRight(width)}  {(turretSwitch.InTurret ? "YES" : "no")}");
             output.WriteLine();
         }
 
@@ -31,11 +30,12 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
                 : "on, waiting for turret";
             var planned = feature.Implemented ? "" : "  (planned)";
             var note = feature.Status is null ? "" : $"  - {feature.Status}";
-            output.WriteLine($"  [{char.ToUpperInvariant(feature.Key)}] {feature.Name.PadRight(width)}  {status}{planned}{note}");
+            var shortcut = feature.Key is { } key ? $"[{char.ToUpperInvariant(key)}]" : "   ";
+            output.WriteLine($"  {shortcut} {feature.Name.PadRight(width)}  {status}{planned}{note}");
         }
 
         output.WriteLine();
-        output.WriteLine("  [K] Turn everything off    [Q] Quit");
+        output.WriteLine($"  [{_keys.Stop}] Turn everything off    [{_keys.Quit}] Quit");
 
         if (_notice is not null)
         {
@@ -50,18 +50,18 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
         key = char.ToLowerInvariant(key);
         _notice = null;
 
-        if (key == QuitKey)
+        if (key == char.ToLowerInvariant(_keys.Quit))
         {
             features.DisableAll();
             return false;
         }
 
-        if (key == KillKey)
+        if (key == char.ToLowerInvariant(_keys.Stop))
         {
             features.DisableAll();
             _notice = "Every feature is off.";
         }
-        else if (key == TurretKey && turretSwitch is not null)
+        else if (key == char.ToLowerInvariant(_keys.Seat) && turretSwitch is not null)
         {
             turretSwitch.Toggle();
         }
@@ -127,7 +127,7 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
         }
     }
 
-    private static char ReadPipedKey()
+    private char ReadPipedKey()
     {
         int next;
         do
@@ -136,6 +136,6 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
         }
         while (next is '\r' or '\n' or ' ');
 
-        return next < 0 ? QuitKey : (char)next;
+        return next < 0 ? _keys.Quit : (char)next;
     }
 }

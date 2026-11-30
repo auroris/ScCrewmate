@@ -4,15 +4,19 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net11.0-windows10.0.19041.0</TargetFramework>
     <SupportedOSPlatformVersion>10.0.18362.0</SupportedOSPlatformVersion>
-    <AssemblyName>sc-agent</AssemblyName>
+    <AssemblyName>crewmate</AssemblyName>
+    <AssemblyName Condition="'$(Configuration)' == 'Debug'">crewmate-debug</AssemblyName>
+    <Product>SC Crewmate</Product>
+    <AssemblyTitle>SC Crewmate</AssemblyTitle>
   </PropertyGroup>
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <ProjectReference Include="..\ScCrewmate.Core\ScCrewmate.Core.csproj" />
     <ProjectReference Include="..\ScCrewmate.Windows\ScCrewmate.Windows.csproj" />
-    <Content Include="models\hud-yolo11n-crop512.onnx">
+    <Content Include="models\hud-yolo11n-crop512.onnx;models\LICENSE-AGPL-3.0.txt">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </Content>
   </ItemGroup>
 

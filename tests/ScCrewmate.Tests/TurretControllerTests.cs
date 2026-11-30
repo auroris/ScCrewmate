@@ -185,6 +185,7 @@ public class TurretControllerTests
     }
 
     [Theory]
+    [Trait("Category", "Fixtures")]
     [InlineData("starfarer-green-planet", 5, -8, 36, -54)]
     [InlineData("starfarer-green-asteroids", 259, -91, 13, 18)]
     [InlineData("starfarer-green-expanded", 192, -11, -36, -24)]
@@ -214,6 +215,7 @@ public class TurretControllerTests
     }
 
     [Fact]
+    [Trait("Category", "Fixtures")]
     public void GreenRingWithoutLockChevronsDoesNotProduceFalseLockReticle()
     {
         const int width = 1920, height = 1080;
@@ -232,6 +234,7 @@ public class TurretControllerTests
     }
 
     [Fact]
+    [Trait("Category", "Fixtures")]
     public void TrackedSightSurvivesOneOccludedCrosshairBarAndDropsWhenRingLeaves()
     {
         const int width = 1920, height = 1080, dx = 259, dy = -91;
