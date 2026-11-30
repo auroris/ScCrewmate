@@ -9,6 +9,7 @@
     <AssemblyName Condition="'$(Configuration)' == 'Debug'">crewmate-debug</AssemblyName>
     <Product>SC Crewmate</Product>
     <AssemblyTitle>SC Crewmate</AssemblyTitle>
+    <ApplicationIcon>crewmate.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>

@@ -107,17 +107,17 @@ public sealed class LocalAgentControlsTests
     }
 
     [Fact]
-    public void BindingPageDisarmsAndBlocksNewHotkeysUntilYouLeave()
+    public void ChoosingADeviceDisarmsAndBlocksNewHotkeysUntilThePickerCloses()
     {
         Press(VirtualKeys.Up);
-        _local.SetBindingMode(false);
+        _local.SetChoosingDevice(false);
         Assert.True(_local.Walking);
-        _local.SetBindingMode(true);
+        _local.SetChoosingDevice(true);
         Press(VirtualKeys.Up);
         Press(VirtualKeys.Left);
         Assert.False(_local.GunnerEnabled);
         Assert.False(_local.Walking);
-        _local.SetBindingMode(false);
+        _local.SetChoosingDevice(false);
         Press(VirtualKeys.Up);
         _local.Disarm();
         Press(VirtualKeys.Up);
@@ -127,7 +127,7 @@ public sealed class LocalAgentControlsTests
     }
 
     [Fact]
-    public void BackgroundWalkStopsOnAnyMovementPressOrWhenGameCloses()
+    public void BackgroundWalkIgnoresOtherWindowsAndStopsWhenGameCloses()
     {
         var stick = new FakeJoystick();
         bool focused = true, gameOpen = true;
@@ -148,14 +148,16 @@ public sealed class LocalAgentControlsTests
         focused = false;
         local.Tick();
         Assert.True(local.Walking);
-        Tap(VirtualKeys.A);
+        foreach (var key in new[] { VirtualKeys.W, VirtualKeys.A, VirtualKeys.S, VirtualKeys.D }) Tap(key);
         Tap(VirtualKeys.Up);
         Tap(VirtualKeys.Left);
-        Assert.False(local.Walking);
+        Assert.True(local.Walking);
         Assert.False(local.GunnerEnabled);
-        Assert.Equal(["Y=1", "Y=0"], stick.Events);
+        Assert.Equal(["Y=1"], stick.Events);
 
         focused = true;
+        Tap(VirtualKeys.A);
+        Assert.False(local.Walking);
         // Closing Star Citizen while tasked out automatically releases Walk.
         Tap(VirtualKeys.Up);
         focused = false;
@@ -165,5 +167,47 @@ public sealed class LocalAgentControlsTests
         local.Tick();
         Assert.False(local.Walking);
         Assert.Equal(["Y=1", "Y=0", "Y=1", "Y=0"], stick.Events);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void QueuedKeysUseTheirOriginalForegroundWindow(bool injected)
+    {
+        _local.OnKey(new(VirtualKeys.Up, true, injected) { GameFocusedAtCapture = false });
+        _local.OnKey(new(VirtualKeys.Up, false, injected));
+        Assert.False(_local.Walking);
+        Press(VirtualKeys.Up, injected);
+        _local.OnKey(new(VirtualKeys.W, true, injected) { GameFocusedAtCapture = false });
+        Assert.True(_local.Walking);
+        _focused = false;
+        _local.OnKey(new(VirtualKeys.W, true, injected) { GameFocusedAtCapture = true });
+        Assert.False(_local.Walking);
+    }
+
+    [Theory]
+    [InlineData(BindingDelay.ThreeSeconds, VirtualKeys.Up)]
+    [InlineData(BindingDelay.None, VirtualKeys.Up)]
+    [InlineData(BindingDelay.ThreeSeconds, VirtualKeys.Left)]
+    [InlineData(BindingDelay.None, VirtualKeys.Left)]
+    public async Task GameHotkeyTakesOverAPendingOrHeldTestPulse(BindingDelay delay, int hotkey)
+    {
+        var wait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var helper = new BindingHelper(_stick, TextWriter.Null, _ => wait.Task, delay);
+        using var cancellation = new CancellationTokenSource();
+        var pulse = _local.SendBindingPulseAsync(helper, ControlMap.Fire, cancellation);
+        _focused = false;
+        Press(hotkey);
+        Assert.False(cancellation.IsCancellationRequested);
+        _focused = true;
+        Press(hotkey);
+        Assert.True(cancellation.IsCancellationRequested);
+        wait.SetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pulse);
+        List<string> expected = delay == BindingDelay.None ? ["button 1 down", "reset"] : [];
+        if (hotkey == VirtualKeys.Up) expected.Add("Y=1");
+        Assert.Equal(expected, _stick.Events);
+        Assert.Equal(hotkey == VirtualKeys.Up, _local.Walking);
+        Assert.Equal(hotkey == VirtualKeys.Left, _local.GunnerEnabled);
     }
 }

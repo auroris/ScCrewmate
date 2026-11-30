@@ -83,7 +83,7 @@
                 <Grid>
                     <StackPanel x:Name="Hotkeys">
                         <TextBlock Text="Hotkeys" Style="{StaticResource Heading}"/>
-                        <TextBlock Text="Focus Star Citizen to turn walking or the gunner on." Style="{StaticResource Intro}"/>
+                        <TextBlock Text="These shortcuts work on every page while Star Citizen has focus." Style="{StaticResource Intro}"/>
                         <Border Style="{StaticResource Panel}"><StackPanel x:Name="HotkeyRows"/></Border>
                         <TextBlock Text="Current activity" FontSize="18" FontWeight="SemiBold" Margin="0,24,0,10"/>
                         <Border Style="{StaticResource Panel}"><StackPanel>

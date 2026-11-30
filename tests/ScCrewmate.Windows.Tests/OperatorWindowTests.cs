@@ -32,12 +32,18 @@ public sealed class OperatorWindowTests
     {
         var api = new VJoyDeviceTests.FakeVJoy { ExpectedId = 6, Buttons = 8 };
         for (uint usage = 0x30; usage <= 0x37; usage++) api.Ranges[usage] = (0, 32768);
+#if DEBUG
+        var profile = ControlBindings.Default;
+#else
         var profile = ControlBindings.DefaultRelease;
+#endif
         using var device = new VJoyConnection(api, 6, profile.RequiredVJoyAxes(), profile.RequiredVJoyButtonCount());
         var gunner = new TurretGunner(device, () => default, () => true);
         var local = new LocalAgentControls(device, gunner, () => true, bindings: profile);
+        int clips = 0;
+        local.ClipDumpRequested += () => clips++;
         var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".json");
-        var window = new OperatorWindow(device, profile, startBinding, "", () => "Auto-walk off", local.SetBindingMode, local.Disarm,
+        var window = new OperatorWindow(device, profile, startBinding, "", () => "Auto-walk off", local, () => { },
             outputs =>
             {
                 var updated = profile with { Outputs = outputs };
@@ -49,8 +55,22 @@ public sealed class OperatorWindowTests
             var pages = (ListBox)window.FindName("Pages");
             Assert.Equal(startBinding ? 2 : 0, pages.SelectedIndex);
             Assert.Contains("#6", ((TextBlock)window.FindName("DeviceName")).Text);
+            foreach (int page in new[] { 0, 1, 2 })
+            {
+                pages.SelectedIndex = page;
+                Tap(VirtualKeys.Up);
+                Assert.True(local.Walking);
+                Tap(VirtualKeys.W);
+                Assert.False(local.Walking);
+                Tap(VirtualKeys.Left);
+                Assert.True(local.GunnerEnabled);
+                Tap(VirtualKeys.Left);
+                Assert.False(local.GunnerEnabled);
+                Tap(VirtualKeys.Right);
+                Assert.Equal(profile.Inputs.DumpClip.HasValue ? page + 1 : 0, clips);
+            }
             pages.SelectedIndex = 0;
-            Assert.Equal(3, ((StackPanel)window.FindName("HotkeyRows")).Children.Count);
+            Assert.Equal(profile.Inputs.DumpClip.HasValue ? 4 : 3, ((StackPanel)window.FindName("HotkeyRows")).Children.Count);
             pages.SelectedIndex = 1;
             var mappingRows = (StackPanel)window.FindName("MappingRows");
             var walk = mappingRows.Children.Cast<Grid>().SelectMany(r => r.Children.OfType<ComboBox>())
@@ -70,8 +90,7 @@ public sealed class OperatorWindowTests
             Assert.Equal("button 8 True", api.Calls.Last());
 
             pages.SelectedIndex = 2;
-            Assert.False(local.Walking);
-            Assert.Equal("button 8 False", api.Calls.Last());
+            Assert.True(local.Walking);
             var buttons = (UniformGrid)window.FindName("ButtonBank");
             Assert.Equal(Enumerable.Range(1, 8).Select(n => $"Button {n}"),
                 buttons.Children.Cast<Button>().Select(AutomationProperties.GetName));
@@ -85,7 +104,8 @@ public sealed class OperatorWindowTests
             var pulseButton = (Button)buttons.Children[7];
             var cancel = (Button)window.FindName("CancelButton");
             pulseButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-            Assert.Equal("button 8 True", api.Calls.Last());
+            Assert.False(local.Walking);
+            Assert.Equal(["button 8 False", "button 8 True"], api.Calls.TakeLast(2));
             cancel.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             Assert.Equal("neutral", api.Calls.Last());
             foreach (var selection in new[] { BindingDelay.ThreeSeconds, BindingDelay.FiveSeconds })
@@ -100,11 +120,18 @@ public sealed class OperatorWindowTests
             }
             pulseButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             Assert.False(buttons.IsEnabled);
+            Tap(VirtualKeys.Up);
+            Assert.True(local.Walking);
             pages.SelectedIndex = 0;
-            local.OnKey(new(VirtualKeys.Up, true));
             Assert.Equal("button 8 True", api.Calls.Last());
         }
         finally { local.Stop(); window.Close(); File.Delete(path); }
+
+        void Tap(int key)
+        {
+            local.OnKey(new(key, true));
+            local.OnKey(new(key, false));
+        }
     }
 
 }

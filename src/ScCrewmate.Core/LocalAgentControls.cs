@@ -12,7 +12,8 @@ public sealed class LocalAgentControls
     private readonly Func<bool> _focused, _keepRunning, _connected;
     private ActionBinding _walkOutput;
     private volatile bool _walking, _gunnerEnabled;
-    private bool _stopped, _suspended, _binding;
+    private bool _stopped, _suspended, _choosingDevice;
+    private Action? _cancelPulse;
     private long _enabledAt;
 
     public bool Walking => _walking;
@@ -40,17 +41,18 @@ public sealed class LocalAgentControls
         {
             if (key.IsDown && _cancelKeys.Contains(key.VirtualKey))
             {
-                EndWalk();
+                if (_walking && DirectedAtGame(key)) EndWalk();
                 return;
             }
             if (key.VirtualKey != _inputs.ToggleWalk && key.VirtualKey != _inputs.ToggleGunner &&
                 key.VirtualKey != _inputs.DumpClip) return;
             if (!key.IsDown) { _down.Remove(key.VirtualKey); return; }
-            if (!_down.Add(key.VirtualKey) || _stopped || _suspended || _binding ||
-                key.CapturedAt < _enabledAt || !_connected() || !_focused()) return;
+            if (!_down.Add(key.VirtualKey) || _stopped || _suspended || _choosingDevice ||
+                key.CapturedAt < _enabledAt || !_connected() || !DirectedAtGame(key)) return;
 
             if (key.VirtualKey == _inputs.ToggleWalk)
             {
+                _cancelPulse?.Invoke();
                 if (_walking) EndWalk();
                 else if (!_gunnerEnabled && WalkAllowed())
                 {
@@ -60,6 +62,7 @@ public sealed class LocalAgentControls
             }
             else if (key.VirtualKey == _inputs.ToggleGunner)
             {
+                _cancelPulse?.Invoke();
                 EndWalk();
                 bool enable = !_gunnerEnabled;
                 _gunner.SetModes(enable, enable);
@@ -69,6 +72,7 @@ public sealed class LocalAgentControls
         }
     }
 
+    private bool DirectedAtGame(KeyEvent key) => key.GameFocusedAtCapture ?? _focused();
     private bool WalkAllowed() => _walkOutput.IsKeyboard ? _focused() : _keepRunning();
     private void EndWalk()
     {
@@ -87,19 +91,46 @@ public sealed class LocalAgentControls
         lock (_sync)
         {
             _enabledAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            _cancelPulse?.Invoke();
             _gunnerEnabled = false;
             try { EndWalk(); }
             finally { _gunner.SetModes(false, false); }
         }
     }
 
-    public void SetBindingMode(bool binding)
+    public void SetChoosingDevice(bool choosing)
     {
         lock (_sync)
         {
-            if (_binding == binding) return;
-            _binding = binding;
+            if (_choosingDevice == choosing) return;
+            _choosingDevice = choosing;
             Disarm();
+        }
+    }
+
+    public async Task SendBindingPulseAsync(BindingHelper helper, GameControl control, CancellationTokenSource cancellation)
+    {
+        void CancelPulse()
+        {
+            cancellation.Cancel();
+            helper.Release(); // Finish the neutral report before a game hotkey writes new output.
+        }
+
+        lock (_sync)
+        {
+            cancellation.Token.ThrowIfCancellationRequested();
+            if (_stopped || _suspended || _choosingDevice || !_connected())
+            {
+                cancellation.Cancel();
+                return;
+            }
+            Disarm();
+            _cancelPulse = CancelPulse;
+        }
+        try { await helper.PulseAsync(control, cancellation.Token).ConfigureAwait(false); }
+        finally
+        {
+            lock (_sync) { if (_cancelPulse == CancelPulse) _cancelPulse = null; }
         }
     }
 

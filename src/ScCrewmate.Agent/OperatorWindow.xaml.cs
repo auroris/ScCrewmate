@@ -13,8 +13,8 @@ internal enum OperatorPage { Hotkeys, Mapping, Binding }
 public partial class OperatorWindow : Window
 {
     private readonly VJoyConnection _connection;
-    private readonly Action<bool> _bindingMode;
-    private readonly Action _stop;
+    private readonly LocalAgentControls _controls;
+    private readonly Action _stopRecording;
     private readonly Func<OutputBindings, ControlBindings> _save;
     private readonly Func<string> _activity;
     private readonly DispatcherTimer _refresh;
@@ -26,10 +26,10 @@ public partial class OperatorWindow : Window
     internal int? NextDevice { get; private set; }
 
     internal OperatorWindow(VJoyConnection connection, ControlBindings profile, bool startBinding, string diagnostics,
-        Func<string> activity, Action<bool> bindingMode, Action stop, Func<OutputBindings, ControlBindings> save)
+        Func<string> activity, LocalAgentControls controls, Action stopRecording, Func<OutputBindings, ControlBindings> save)
     {
         InitializeComponent();
-        (_connection, _profile, _activity, _bindingMode, _stop, _save) = (connection, profile, activity, bindingMode, stop, save);
+        (_connection, _profile, _activity, _controls, _stopRecording, _save) = (connection, profile, activity, controls, stopRecording, save);
         Diagnostics.Text = diagnostics;
         Diagnostics.Visibility = diagnostics.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
 #if DEBUG
@@ -38,7 +38,7 @@ public partial class OperatorWindow : Window
         var inputs = profile.Inputs;
         AddHotkey(KeyName(inputs.ToggleWalk), "Toggle auto-walk", "Press once to walk forward and again to stop.");
         AddHotkey(KeyName(inputs.ToggleGunner), "Toggle turret gunner", "Track the selected target, fire on green and cycle unreachable targets.");
-        AddHotkey(string.Join(" / ", inputs.MovementKeys.Select(KeyCatalog.FormatVirtualKey)), "Cancel auto-walk", "Any press stops walking, including while typing.");
+        AddHotkey(string.Join(" / ", inputs.MovementKeys.Select(KeyCatalog.FormatVirtualKey)), "Cancel auto-walk", "Press in Star Citizen to stop walking, including while typing in game chat.");
         if (inputs.DumpClip is { } clip) AddHotkey(KeyName(clip), "Record a diagnostic clip", "Capture ten seconds of HUD frames and detailed logs.");
         AddMapping("Turret yaw", _yaw);
         AddMapping("Turret pitch", _pitch);
@@ -248,7 +248,8 @@ public partial class OperatorWindow : Window
         Refresh();
         try
         {
-            var pulse = helper.PulseAsync(control, cancellation.Token);
+            _stopRecording();
+            var pulse = _controls.SendBindingPulseAsync(helper, control, cancellation);
             if (await Task.WhenAny(device.Disconnected, pulse) == device.Disconnected) cancellation.Cancel();
             await pulse;
         }
@@ -296,8 +297,6 @@ public partial class OperatorWindow : Window
         if (e.Source != Pages || Pages.SelectedIndex < 0) return;
         var page = (OperatorPage)Pages.SelectedIndex;
         CancelPulse();
-        try { _bindingMode(page == OperatorPage.Binding); }
-        catch (VJoyOutputException error) { Notice.Text = error.Message; }
         Hotkeys.Visibility = page == OperatorPage.Hotkeys ? Visibility.Visible : Visibility.Collapsed;
         Mapping.Visibility = page == OperatorPage.Mapping ? Visibility.Visible : Visibility.Collapsed;
         Binding.Visibility = page == OperatorPage.Binding ? Visibility.Visible : Visibility.Collapsed;
@@ -315,14 +314,14 @@ public partial class OperatorWindow : Window
 
     private void StopAll(object sender, RoutedEventArgs e)
     {
-        try { _stop(); }
+        try { _controls.Disarm(); _stopRecording(); }
         catch (VJoyOutputException error) { Notice.Text = error.Message; }
     }
 
     private void ChangeDevice(object sender, RoutedEventArgs e)
     {
         CancelPulse();
-        try { _bindingMode(true); }
+        try { _controls.SetChoosingDevice(true); _stopRecording(); }
         catch (VJoyOutputException error) { Notice.Text = error.Message; }
         var selected = DevicePicker.Choose(_connection.Device.Id, this);
         if (selected.HasValue && selected != _connection.Device.Id)
@@ -330,6 +329,6 @@ public partial class OperatorWindow : Window
             NextDevice = selected;
             Close();
         }
-        else _bindingMode(Pages.SelectedIndex == (int)OperatorPage.Binding);
+        else _controls.SetChoosingDevice(false);
     }
 }

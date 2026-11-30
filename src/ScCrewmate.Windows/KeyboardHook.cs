@@ -18,8 +18,9 @@ public sealed class KeyboardHook : IDisposable
     private const uint WM_QUIT = 0x0012;
     private const uint LLKHF_INJECTED = 0x10;
 
-    private readonly Channel<KeyEvent> _events =
-        Channel.CreateUnbounded<KeyEvent>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly WindowMatcher? _gameWindow;
+    private readonly Channel<(KeyEvent Key, nint Window)> _events =
+        Channel.CreateUnbounded<(KeyEvent, nint)>(new UnboundedChannelOptions { SingleReader = true });
     private readonly ManualResetEventSlim _ready = new();
     private readonly Thread _thread;
     private readonly HookProc _callback;
@@ -30,8 +31,9 @@ public sealed class KeyboardHook : IDisposable
     private uint _threadId;
     private int _startError;
 
-    public KeyboardHook(bool monitorControlActivity = false)
+    public KeyboardHook(bool monitorControlActivity = false, WindowMatcher? gameWindow = null)
     {
+        _gameWindow = gameWindow;
         _callback = Callback;
         if (monitorControlActivity) _mouseCallback = MouseCallback;
         _ = Task.Run(DispatchAsync);
@@ -119,10 +121,12 @@ public sealed class KeyboardHook : IDisposable
                 return CallNextHookEx(0, code, wParam, lParam);
             if (_mouseCallback is not null)
                 RecordButton((int)data.vkCode, isDown);
-            _events.Writer.TryWrite(new KeyEvent(
+            var key = new KeyEvent(
                 (int)data.vkCode,
                 isDown,
-                (data.flags & LLKHF_INJECTED) != 0));
+                (data.flags & LLKHF_INJECTED) != 0);
+            // Focus can switch before dispatch. Only the handle is needed on the hook thread.
+            _events.Writer.TryWrite((key, isDown && _gameWindow is not null ? ForegroundWindow.GetForegroundWindow() : 0));
         }
 
         return CallNextHookEx(0, code, wParam, lParam);
@@ -149,11 +153,12 @@ public sealed class KeyboardHook : IDisposable
 
     private async Task DispatchAsync()
     {
-        await foreach (var key in _events.Reader.ReadAllAsync().ConfigureAwait(false))
+        await foreach (var (key, window) in _events.Reader.ReadAllAsync().ConfigureAwait(false))
         {
             try
             {
-                KeyChanged?.Invoke(key);
+                bool? gameFocused = key.IsDown ? _gameWindow?.Matches(ForegroundWindow.TitleOf(window)) : null;
+                KeyChanged?.Invoke(key with { GameFocusedAtCapture = gameFocused });
             }
             catch (Exception error)
             {

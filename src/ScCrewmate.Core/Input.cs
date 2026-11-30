@@ -8,6 +8,8 @@ public readonly record struct KeyEvent(int VirtualKey, bool IsDown, bool IsInjec
 {
     // Recorded before the keyboard hook queues the event for dispatch.
     public long CapturedAt { get; } = System.Diagnostics.Stopwatch.GetTimestamp();
+    /// <summary>Whether the key-down targeted the game, when the listener supplies window information.</summary>
+    public bool? GameFocusedAtCapture { get; init; }
 }
 
 /// <summary>Windows virtual-key codes for the keys SC Crewmate listens for.</summary>

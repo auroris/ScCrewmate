@@ -226,7 +226,7 @@ internal static class Program
             }
             using var capture = new TurretCapture(gameWindow, targetColor, neuralDetector, detectionMode);
             using var shutdown = new CancellationTokenSource();
-            using var hook = new KeyboardHook(monitorControlActivity: true);
+            using var hook = new KeyboardHook(monitorControlActivity: true, gameWindow: gameWindow);
             var keyboard = new SendInputKeyboard();
             bool KeyboardOutputAllowed() => joystick.Connected && GameFocused();
             // Keyboard outputs require game focus; vJoy outputs work whenever Star Citizen is visible.
@@ -273,7 +273,7 @@ internal static class Program
             TrackingLossScreenshots? screenshots = null;
 #endif
 
-            var window = new OperatorWindow(joystick, controls, bindMode, diagnostics, Activity, SetBindingMode, StopControls, Save);
+            var window = new OperatorWindow(joystick, controls, bindMode, diagnostics, Activity, local, () => screenshots?.StopBurst(), Save);
             capture.NeuralDetectorFailed += error => window.Report($"HUD detection switched to rules: {error.Message}");
             hook.KeyChanged += local.OnKey;
             hook.HandlerFailed += OnLocalError;
@@ -334,18 +334,6 @@ internal static class Program
                 local.ChangeOutputs(outputs, () => joystick.SaveMapping(updated, controlsFilePath, DiagnosticsBuild));
                 controls = updated;
                 return controls;
-            }
-
-            void SetBindingMode(bool enabled)
-            {
-                local.SetBindingMode(enabled);
-                if (enabled) screenshots?.StopBurst();
-            }
-
-            void StopControls()
-            {
-                local.Disarm();
-                screenshots?.StopBurst();
             }
 
             void OnLocalError(Exception error)
