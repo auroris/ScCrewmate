@@ -96,49 +96,54 @@ internal sealed partial class ShipTargetBox
     /// (R above 58 and well above G and B); white includes the gray where white strokes and the
     /// smaller range text fade across the cyan sight (all channels at least 110, within 40 of each other).
     /// </summary>
-    private static void CountCells(ReadOnlySpan<int> pixels, int width, int height, int stride, Span<int> red, Span<int> white)
+    internal static void CountCells(ReadOnlySpan<int> pixels, int width, int height, int stride, Span<int> red, Span<int> white,
+        bool vectorize = true)
     {
         red.Clear();
         white.Clear();
-        int chunks = Vector128.IsHardwareAccelerated ? width / Cell : 0;
+        // One 8-pixel vector spans two cells of one row.
+        int pairs = vectorize && Vector256.IsHardwareAccelerated ? width / (2 * Cell) : 0;
         ref int origin = ref MemoryMarshal.GetReference(pixels);
-        var channel = Vector128.Create(255);
-        var redFloor = Vector128.Create(58);
-        var redOverGreen = Vector128.Create(30);
-        var redOverBlue = Vector128.Create(25);
-        var whiteFloor = Vector128.Create(109);
-        var whiteSpread = Vector128.Create(40);
+        var channel = Vector256.Create(255);
+        var redFloor = Vector256.Create(58);
+        var redOverGreen = Vector256.Create(30);
+        var redOverBlue = Vector256.Create(25);
+        var whiteFloor = Vector256.Create(109);
+        var whiteSpread = Vector256.Create(40);
         for (int cellY = 0; cellY * Cell < height; cellY++)
         {
             int y0 = cellY * Cell, rows = Math.Min(Cell, height - y0);
             int row = (cellY + 1) * stride + 1;
-            for (int cx = 0; cx < chunks; cx++)
+            for (int pair = 0; pair < pairs; pair++)
             {
-                // One 4-pixel vector is one cell row. Sum the cell's rows lane-wise, then across lanes once.
-                Vector128<int> redSum = Vector128<int>.Zero, whiteSum = Vector128<int>.Zero;
+                // Sum the cells' rows lane-wise, then each half across its lanes once.
+                Vector256<int> redSum = Vector256<int>.Zero, whiteSum = Vector256<int>.Zero;
                 for (int dy = 0; dy < rows; dy++)
                 {
-                    var p = Vector128.LoadUnsafe(ref origin, (nuint)((y0 + dy) * width + cx * Cell));
-                    var r = Vector128.ShiftRightLogical(p, 16) & channel;
-                    var g = Vector128.ShiftRightLogical(p, 8) & channel;
+                    var p = Vector256.LoadUnsafe(ref origin, (nuint)((y0 + dy) * width + pair * 2 * Cell));
+                    var r = Vector256.ShiftRightLogical(p, 16) & channel;
+                    var g = Vector256.ShiftRightLogical(p, 8) & channel;
                     var b = p & channel;
                     // Reject warm orange/brown sunlit cockpit struts and planet surfaces where G >> B.
                     var greenOverBlue = g - b;
-                    redSum += Vector128.GreaterThan(r, redFloor) & Vector128.GreaterThan(r, g + redOverGreen) &
-                        Vector128.GreaterThan(r, b + redOverBlue) &
-                        (Vector128.LessThanOrEqual(g, b) | Vector128.GreaterThanOrEqual(r - g, greenOverBlue + greenOverBlue));
-                    var min = Vector128.Min(Vector128.Min(r, g), b);
-                    var max = Vector128.Max(Vector128.Max(r, g), b);
-                    whiteSum += Vector128.GreaterThan(min, whiteFloor) & Vector128.LessThanOrEqual(max - min, whiteSpread);
+                    redSum += Vector256.GreaterThan(r, redFloor) & Vector256.GreaterThan(r, g + redOverGreen) &
+                        Vector256.GreaterThan(r, b + redOverBlue) &
+                        (Vector256.LessThanOrEqual(g, b) | Vector256.GreaterThanOrEqual(r - g, greenOverBlue + greenOverBlue));
+                    var min = Vector256.Min(Vector256.Min(r, g), b);
+                    var max = Vector256.Max(Vector256.Max(r, g), b);
+                    whiteSum += Vector256.GreaterThan(min, whiteFloor) & Vector256.LessThanOrEqual(max - min, whiteSpread);
                 }
                 // Each matching lane holds -1.
-                red[row + cx] = -Vector128.Sum(redSum);
-                white[row + cx] = -Vector128.Sum(whiteSum);
+                int cell = row + 2 * pair;
+                red[cell] = -Vector128.Sum(redSum.GetLower());
+                red[cell + 1] = -Vector128.Sum(redSum.GetUpper());
+                white[cell] = -Vector128.Sum(whiteSum.GetLower());
+                white[cell + 1] = -Vector128.Sum(whiteSum.GetUpper());
             }
             for (int dy = 0; dy < rows; dy++)
             {
                 var scan = pixels.Slice((y0 + dy) * width, width);
-                for (int x = chunks * Cell; x < width; x++)
+                for (int x = pairs * 2 * Cell; x < width; x++)
                 {
                     int p = scan[x];
                     int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;

@@ -58,7 +58,7 @@ public sealed partial class TurretHud(
     private readonly List<(Point Position, int Score)> _arrows = [];
     private readonly ArrowAppearance _trackedArrow = new();
 
-    private readonly record struct Point(int X, int Y);
+    internal readonly record struct Point(int X, int Y);
     private readonly record struct Viewport(int Width, int Height, double Scale)
     {
         public bool Large => Scale > 1.01;
@@ -118,7 +118,7 @@ public sealed partial class TurretHud(
         var viewport = new Viewport(width, height, _sightScale);
         var pixels = PrepareCenter(frame, viewport);
         Point? prior = PriorSight(viewport, capturedAt);
-        Point? center = pixels.IsEmpty ? null : LocateSight(pixels, viewport, prior);
+        Point? center = pixels.IsEmpty ? null : LocateSight(pixels, _sightMaps, viewport, prior);
         if (center is null)
         {
             // Dynamic FOV / zoom turrets smoothly expand the sight ring between 1.0x and ~2.1x. While a recent
@@ -132,7 +132,7 @@ public sealed partial class TurretHud(
                 if (candidatePixels.IsEmpty) continue;
                 var found = prior is { } tracked
                     ? LocateSightNear(candidatePixels, candidateViewport, Rescale(tracked, viewport, candidateViewport))
-                    : LocateSight(candidatePixels, candidateViewport, null);
+                    : LocateSight(candidatePixels, _sightMaps, candidateViewport, null);
                 if (found is null) continue;
                 _sightScale = candidateScale;
                 viewport = candidateViewport;
@@ -184,6 +184,7 @@ public sealed partial class TurretHud(
     /// </summary>
     private ReadOnlySpan<int> PrepareCenter(ReadOnlySpan<int> frame, Viewport viewport)
     {
+        _sightMaps.Invalidate();
         int width = viewport.Width, height = viewport.Height;
         double scale = viewport.Scale;
         bool scaled = viewport.Large;
@@ -244,7 +245,7 @@ public sealed partial class TurretHud(
     // arrow continues to orbit the center of the viewport.
     private const int SightTravel = Middle - 70;
 
-    private static Point? LocateSight(ReadOnlySpan<int> pixels, Viewport viewport, Point? priorSight)
+    private static Point? LocateSight(ReadOnlySpan<int> pixels, SightContrastMaps maps, Viewport viewport, Point? priorSight)
     {
         const int travel = SightTravel;
         int arcRadius = viewport.Large ? 47 : 50;
@@ -255,11 +256,11 @@ public sealed partial class TurretHud(
             ? FindSightNear(pixels, viewport, near) ?? FindRelaxedSightNear(pixels, viewport, near)
             : null;
         center ??= FindSight(pixels, 28) ?? FindArcSight(pixels, 28, arcRadius)
-            ?? FindSight(pixels, travel)
-            ?? (viewport.Large ? FindSight(pixels, travel, expandedRing: true) : null)
-            ?? FindArcSight(pixels, travel, arcRadius)
-            ?? (arcRadius == 50 ? null : FindArcSight(pixels, travel))
-            ?? FindArcSight(pixels, travel, 53)
+            ?? FindSightWide(pixels, maps)
+            ?? (viewport.Large ? FindSightWide(pixels, maps, expandedRing: true) : null)
+            ?? FindArcSightWide(pixels, maps, arcRadius)
+            ?? (arcRadius == 50 ? null : FindArcSightWide(pixels, maps, 50))
+            ?? FindArcSightWide(pixels, maps, 53)
             ?? FindRolledSight(pixels, travel, viewport.Large);
         // When a canopy strut, bright cockpit LED, orange hull, or tracer momentarily obscures one of the four bars
         // or softens the outer ring on an already-tracked sight, keep lock with relaxed arcs anchored on it.
@@ -624,13 +625,7 @@ public sealed partial class TurretHud(
         var capturedAt = sight.CapturedAt;
         sight = sight with { MarkerColor = color };
         var lastBox = color == _lastColor ? _lastBox : null;
-        int ink = 0;
-        for (var i = 0; i < pixels.Length; i++)
-        {
-            byte value = IsTargetPixel(pixels[i], color) ? (byte)1 : (byte)0;
-            _markerPixels[i] = value;
-            ink += value;
-        }
+        int ink = FillMarkerMask(pixels, color, _markerPixels);
         bool redSightBars = color == TargetMarkerColor.Red && sight.SightLimitReached;
         if (redSightBars)
         {
@@ -806,7 +801,7 @@ public sealed partial class TurretHud(
             Math.Max(Middle - travel, anchor.X - halfWindow), Math.Min(Middle + travel, anchor.X + halfWindow),
             Math.Max(Middle - travel, anchor.Y - halfWindow), Math.Min(Middle + travel, anchor.Y + halfWindow), radius, trackedContinuation);
 
-    private static Point? FindArcSightBox(ReadOnlySpan<int> pixels, int minX, int maxX, int minY, int maxY, int radius, bool trackedContinuation)
+    internal static Point? FindArcSightBox(ReadOnlySpan<int> pixels, int minX, int maxX, int minY, int maxY, int radius, bool trackedContinuation)
     {
         Point? best = null;
         int bestScore = 0;
@@ -862,7 +857,7 @@ public sealed partial class TurretHud(
             Math.Max(Middle - travel, anchor.Y - halfWindow), Math.Min(Middle + travel, anchor.Y + halfWindow),
             expandedRing, minBars);
 
-    private static Point? FindSightBox(ReadOnlySpan<int> pixels, int minX, int maxX, int minY, int maxY,
+    internal static Point? FindSightBox(ReadOnlySpan<int> pixels, int minX, int maxX, int minY, int maxY,
         bool expandedRing, int minBars)
     {
         // Each cardinal bar is about 26 x 5 pixels. Find their shared center by contrast,
@@ -919,8 +914,8 @@ public sealed partial class TurretHud(
         FindRolledSightBox(pixels, Middle - travel, Middle + travel, Middle - travel, Middle + travel,
             step: 2, allowExpanded, minArms: 4);
 
-    private static Point? FindRolledSightBox(ReadOnlySpan<int> pixels, int minX, int maxX, int minY, int maxY, int step, bool allowExpanded,
-        int minArms)
+    internal static Point? FindRolledSightBox(ReadOnlySpan<int> pixels, int minX, int maxX, int minY, int maxY, int step, bool allowExpanded,
+        int minArms, bool vectorize = true)
     {
         // Rolled turret crosshairs (white, cyan, orange, or red) keep four symmetric 90-degree bars at
         // radius ~44..58 px joined by the outer solution ring. Coarse-to-fine search with flat offsets stays < 2 ms.
@@ -929,7 +924,12 @@ public sealed partial class TurretHud(
         int coarseScore = 0;
         bool strictRing = minArms < 4;
 
-        for (int y = minY; y <= maxY; y += step)
+        if (vectorize && step == 2 && WideSearchAccelerated)
+        {
+            CoarseRolledSightFast(pixels, minX, maxX, minY, maxY, allowExpanded, minArms, strictRing,
+                ref coarseBest, ref coarseAngle, ref coarseScore);
+        }
+        else for (int y = minY; y <= maxY; y += step)
         for (int x = minX; x <= maxX; x += step)
         {
             int i = y * Size + x;
