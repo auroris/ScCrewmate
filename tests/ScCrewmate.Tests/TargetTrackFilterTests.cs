@@ -30,6 +30,24 @@ public class TargetTrackFilterTests
     }
 
     [Fact]
+    public void ARepeatedUpdateOfTheSameCaptureStartsFromThatCapturesTentatives()
+    {
+        var filter = new TargetTrackFilter();
+        // Frame 0 seeds a tentative target.
+        Assert.False(filter.Update([new TargetCandidate(1100, 520, TargetCue.Brackets, 0.72)], AtMs(0)).IsConfirmed);
+
+        // Frame 1, first pass (a moving crop): it sees only an unrelated candidate, which replaces the seed.
+        Assert.False(filter.Update([new TargetCandidate(300, 200, TargetCue.Brackets, 0.70)], AtMs(33)).IsConfirmed);
+
+        // Frame 1, second pass (a full-screen sweep): the original target, still within confirmation range.
+        // Starting from the first pass's seeds, which have no elapsed time, it could never confirm.
+        var sweep = filter.Update([new TargetCandidate(1104, 522, TargetCue.Brackets, 0.70),
+            new TargetCandidate(300, 200, TargetCue.Brackets, 0.70)], AtMs(33));
+        Assert.True(sweep.IsConfirmed);
+        Assert.Equal((1104d, 522d), (sweep.Selected!.Value.X, sweep.Selected.Value.Y));
+    }
+
+    [Fact]
     public void PrefersCandidateNearestPredictedLocalityOverHigherConfidenceDistantDistractor()
     {
         var filter = new TargetTrackFilter();
@@ -122,5 +140,29 @@ public class TargetTrackFilterTests
         var distantWeak = filter.Update([new TargetCandidate(1500, 300, TargetCue.Brackets, 0.22, TargetMarkerColor.Red)], AtMs(133));
         Assert.False(distantWeak.IsConfirmed);
         Assert.Null(distantWeak.Selected);
+    }
+
+    [Fact]
+    public void AuthoritativeImmediateConfirmSupersedesDriftedTrackWithoutSnappingBack()
+    {
+        var filter = new TargetTrackFilter();
+        // Neural track drifted onto a red nameplate at (906, 640).
+        filter.Update([new TargetCandidate(906, 640, TargetCue.Brackets, 0.72, TargetMarkerColor.Red)], AtMs(0));
+        var drifted = filter.Update([new TargetCandidate(906, 640, TargetCue.Brackets, 0.72, TargetMarkerColor.Red)], AtMs(33));
+        Assert.True(drifted.IsConfirmed);
+
+        // Rule-based detector confirms the real ship box 105 px above at (914, 535) with ImmediateConfirm=true.
+        var authoritative = filter.Update(
+            [new TargetCandidate(914, 535, TargetCue.Brackets, 1.0, TargetMarkerColor.Red, ImmediateConfirm: true)],
+            AtMs(66));
+        Assert.True(authoritative.IsConfirmed);
+        Assert.Equal((914d, 535d), (authoritative.Selected!.Value.X, authoritative.Selected.Value.Y));
+
+        // Next frame: if neural only sees the old nameplate at (906, 640) again, locality stays at (914, 535) -> rejected!
+        var snapBack = filter.Update(
+            [new TargetCandidate(906, 640, TargetCue.Brackets, 0.75, TargetMarkerColor.Red)],
+            AtMs(100));
+        Assert.False(snapBack.IsConfirmed);
+        Assert.True(snapBack.RejectedSpurious);
     }
 }

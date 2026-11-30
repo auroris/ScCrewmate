@@ -1,33 +1,28 @@
 using Microsoft.ML.OnnxRuntime;
-using Microsoft.ML.OnnxRuntime.Tensors;
 using ScCrewmate.Core;
 
 namespace ScCrewmate.Windows;
 
 /// <summary>
 /// DirectML GPU-accelerated YOLO11n HUD marker detector operating on native 1:1 512x512 crops.
-/// Uses two separate fixed-batch ONNX sessions (batch=1 moving-locality crop and batch=N full-screen tile sweep)
+/// Uses separate fixed-batch ONNX sessions (batch=1 moving-locality crop and batch=N full-screen tile sweep)
 /// so DirectML compiles static metacommands without dynamic-shape reallocation stalls.
 /// </summary>
 public sealed class OnnxYoloHudDetector : INeuralHudDetector
 {
     public const string DefaultModelFileName = "hud-yolo11n-crop512.onnx";
     private const int DefaultSweepTiles = 12; // 4x3 overlapping 512x512 tiles for 1920x1080
-    private static readonly int[] SingleDims = [1, 3, YoloCropHelper.CropSize, YoloCropHelper.CropSize];
+    // A resized game window can need another tile count. Keep a few sweep sessions rather than recompiling on every change.
+    private const int MaxSweepSessions = 3;
 
     private readonly string _modelPath;
     private readonly float _confidenceFloor;
     private readonly int _deviceId;
     private readonly bool _preferDirectMl;
-    private readonly InferenceSession _singleSession;
-    private readonly string _inputName;
-    private readonly float[] _singleInput = new float[YoloCropHelper.TileFloats];
+    private readonly Runner _single;
     private readonly (int Left, int Top)[] _singleOrigin = new (int Left, int Top)[1];
+    private readonly List<Runner> _sweeps = [];
 
-    private InferenceSession? _sweepSession;
-    private int _sweepBatchSize;
-    private int[] _sweepDims = [];
-    private float[] _sweepInput = [];
     private int _cachedWidth, _cachedHeight;
     private (int Left, int Top)[] _cachedTiles = [];
     private bool _disposed;
@@ -50,11 +45,15 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
         _deviceId = deviceId;
         _preferDirectMl = preferDirectMl;
 
-        (_singleSession, ProviderName) = CreateSession(_modelPath, batchSize: 1, _deviceId, _preferDirectMl);
-        _inputName = _singleSession.InputMetadata.Keys.First();
-
-        EnsureSweepSession(DefaultSweepTiles);
-        if (warmUp) WarmUp();
+        string provider;
+        (_single, provider) = CreateRunner(batchSize: 1);
+        ProviderName = provider;
+        var sweep = SweepRunner(DefaultSweepTiles);
+        if (warmUp)
+        {
+            _single.Run();
+            sweep.Run();
+        }
     }
 
     /// <summary>
@@ -92,8 +91,8 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
 
         var origin = YoloCropHelper.ComputeCropOrigin(width, height, centerX, centerY);
         _singleOrigin[0] = origin;
-        YoloCropHelper.PackCropNchw(frame, width, origin.Left, origin.Top, _singleInput, batchIndex: 0);
-        return RunSession(_singleSession, _singleInput, SingleDims, _singleOrigin, width, height);
+        YoloCropHelper.PackCropNchw(frame, width, origin.Left, origin.Top, _single.Input, batchIndex: 0);
+        return Decode(_single, _singleOrigin, width, height);
     }
 
     public IReadOnlyList<NeuralHudDetection> DetectFullScreen(ReadOnlySpan<int> frame, int width, int height)
@@ -111,73 +110,63 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
         if (_cachedTiles.Length == 1)
             return DetectCrop(frame, width, height, width * 0.5, height * 0.5);
 
-        EnsureSweepSession(_cachedTiles.Length);
+        var sweep = SweepRunner(_cachedTiles.Length);
         for (int i = 0; i < _cachedTiles.Length; i++)
-            YoloCropHelper.PackCropNchw(frame, width, _cachedTiles[i].Left, _cachedTiles[i].Top, _sweepInput, i);
+            YoloCropHelper.PackCropNchw(frame, width, _cachedTiles[i].Left, _cachedTiles[i].Top, sweep.Input, i);
 
-        return RunSession(_sweepSession!, _sweepInput, _sweepDims, _cachedTiles, width, height);
+        return Decode(sweep, _cachedTiles, width, height);
     }
 
-    private IReadOnlyList<NeuralHudDetection> RunSession(
-        InferenceSession session,
-        float[] inputBuffer,
-        int[] dims,
-        ReadOnlySpan<(int Left, int Top)> origins,
-        int frameWidth,
-        int frameHeight)
+    private IReadOnlyList<NeuralHudDetection> Decode(Runner runner, ReadOnlySpan<(int Left, int Top)> origins, int frameWidth, int frameHeight)
     {
-        var tensor = new DenseTensor<float>(inputBuffer, dims);
-        var inputs = new[] { NamedOnnxValue.CreateFromTensor(_inputName, tensor) };
-        using var results = session.Run(inputs);
-        var output = results[0].AsTensor<float>();
-        var shape = output.Dimensions;
+        runner.Run();
+        var shape = runner.OutputShape;
         if (shape.Length != 3) return [];
-
-        var span = output is DenseTensor<float> dense ? dense.Buffer.Span : output.ToArray();
         return YoloCropHelper.DecodeBatchOutput(
-            span,
-            batchCount: shape[0],
-            channels: shape[1],
-            numAnchors: shape[2],
+            runner.Output,
+            batchCount: (int)shape[0],
+            channels: (int)shape[1],
+            numAnchors: (int)shape[2],
             origins,
             frameWidth,
             frameHeight,
             _confidenceFloor);
     }
 
-    private void EnsureSweepSession(int batchSize)
+    private Runner SweepRunner(int batchSize)
     {
-        if (_sweepSession is not null && _sweepBatchSize == batchSize) return;
-        _sweepSession?.Dispose();
-        (_sweepSession, _) = CreateSession(_modelPath, batchSize, _deviceId, _preferDirectMl);
-        _sweepBatchSize = batchSize;
-        _sweepDims = [batchSize, 3, YoloCropHelper.CropSize, YoloCropHelper.CropSize];
-        _sweepInput = new float[batchSize * YoloCropHelper.TileFloats];
+        foreach (var existing in _sweeps)
+            if (existing.BatchSize == batchSize) return existing;
+        if (_sweeps.Count >= MaxSweepSessions)
+        {
+            _sweeps[0].Dispose();
+            _sweeps.RemoveAt(0);
+        }
+        // Creating a runner makes its first run, which compiles the DirectML graph, so a later sweep at this
+        // tile count never pays that again. Keeping the session avoids a recompile when the window size flips back.
+        var (runner, _) = CreateRunner(batchSize);
+        _sweeps.Add(runner);
+        return runner;
     }
 
-    private void WarmUp()
+    private (Runner Runner, string Provider) CreateRunner(int batchSize)
     {
-        var singleTensor = new DenseTensor<float>(_singleInput, SingleDims);
-        var singleInputs = new[] { NamedOnnxValue.CreateFromTensor(_inputName, singleTensor) };
-        for (int i = 0; i < 2; i++)
+        var (session, provider) = CreateSession(_modelPath, batchSize, _deviceId, _preferDirectMl);
+        try
         {
-            using var _ = _singleSession.Run(singleInputs);
+            return (new Runner(session, batchSize), provider);
         }
-
-        if (_sweepSession is not null)
+        catch
         {
-            var sweepTensor = new DenseTensor<float>(_sweepInput, _sweepDims);
-            var sweepInputs = new[] { NamedOnnxValue.CreateFromTensor(_inputName, sweepTensor) };
-            for (int i = 0; i < 2; i++)
-            {
-                using var _ = _sweepSession.Run(sweepInputs);
-            }
+            session.Dispose();
+            throw;
         }
     }
 
     private static (InferenceSession Session, string Provider) CreateSession(
         string modelPath, int batchSize, int deviceId, bool preferDirectMl)
     {
+        string? directMlFailure = null;
         if (preferDirectMl)
         {
             try
@@ -189,14 +178,15 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
                 dmlOptions.AppendExecutionProvider_DML(deviceId);
                 return (new InferenceSession(modelPath, dmlOptions), $"DirectML GPU #{deviceId}");
             }
-            catch
+            catch (Exception error)
             {
-                // Fall back gracefully to CPU if DirectML cannot initialize on this host.
+                // Fall back to the CPU, and say why: the CPU sweep is several times slower.
+                directMlFailure = error.Message;
             }
         }
 
         using var cpuOptions = BuildBaseOptions(batchSize);
-        return (new InferenceSession(modelPath, cpuOptions), "CPU");
+        return (new InferenceSession(modelPath, cpuOptions), directMlFailure is null ? "CPU" : $"CPU (DirectML failed: {directMlFailure})");
     }
 
     private static SessionOptions BuildBaseOptions(int batchSize)
@@ -217,7 +207,62 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
     {
         if (_disposed) return;
         _disposed = true;
-        _singleSession.Dispose();
-        _sweepSession?.Dispose();
+        _single.Dispose();
+        foreach (var sweep in _sweeps) sweep.Dispose();
+        _sweeps.Clear();
+    }
+
+    /// <summary>
+    /// One fixed-batch session with its input and output tensors bound once to managed buffers, so a run
+    /// allocates no tensors, named values or result collections.
+    /// </summary>
+    private sealed class Runner : IDisposable
+    {
+        private readonly InferenceSession _session;
+        private readonly RunOptions _options = new();
+        private readonly string[] _inputNames, _outputNames;
+        private readonly OrtValue[] _inputs, _outputs;
+
+        public int BatchSize { get; }
+        public float[] Input { get; }
+        public float[] Output { get; }
+        public long[] OutputShape { get; }
+
+        public Runner(InferenceSession session, int batchSize)
+        {
+            _session = session;
+            BatchSize = batchSize;
+            _inputNames = [session.InputMetadata.Keys.First()];
+            _outputNames = [session.OutputMetadata.Keys.First()];
+            Input = new float[batchSize * YoloCropHelper.TileFloats];
+            long[] inputShape = [batchSize, 3, YoloCropHelper.CropSize, YoloCropHelper.CropSize];
+            _inputs = [OrtValue.CreateTensorValueFromMemory(Input, inputShape)];
+            try
+            {
+                // Learn the output layout from one run, then bind a buffer of that shape for every later run.
+                using (var probe = session.Run(_options, _inputNames, _inputs, _outputNames))
+                    OutputShape = probe[0].GetTensorTypeAndShape().Shape;
+                long count = 1;
+                foreach (long dimension in OutputShape) count *= dimension;
+                Output = new float[count];
+                _outputs = [OrtValue.CreateTensorValueFromMemory(Output, OutputShape)];
+            }
+            catch
+            {
+                _inputs[0].Dispose();
+                _options.Dispose();
+                throw;
+            }
+        }
+
+        public void Run() => _session.Run(_options, _inputNames, _inputs, _outputNames, _outputs);
+
+        public void Dispose()
+        {
+            _session.Dispose();
+            _inputs[0].Dispose();
+            _outputs[0].Dispose();
+            _options.Dispose();
+        }
     }
 }

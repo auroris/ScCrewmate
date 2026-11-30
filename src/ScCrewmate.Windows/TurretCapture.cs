@@ -35,6 +35,16 @@ public sealed class TurretCapture(
     private int _width;
     private int[] _pixels = [];
 
+    /// <summary>Raised on the reading thread when the YOLO detector throws and the HUD reader falls back to rules.</summary>
+    public event Action<Exception>? NeuralDetectorFailed
+    {
+        add => _hud.NeuralDetectorFailed += value;
+        remove => _hud.NeuralDetectorFailed -= value;
+    }
+
+    /// <summary>True while a YOLO failure has the HUD reader on rules alone.</summary>
+    public bool NeuralDisabled => _hud.NeuralDisabled;
+
     public TurretSight Read()
     {
         var window = ForegroundWindow.FindWindow(gameWindow, _window, excludeMinimized: true);
@@ -186,6 +196,8 @@ public sealed class TurretCapture(
         _window = 0;
         _lastFrame = 0;
         lock (_arrival) _frameReady = false;
+        // A new window or a capture restart must not continue the previous target, sight or marker color.
+        _hud.Reset();
     }
 
     public void Dispose() => Stop();

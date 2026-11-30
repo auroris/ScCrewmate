@@ -1,3 +1,6 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+
 namespace ScCrewmate.Core;
 
 public enum HudDetectionMode
@@ -40,9 +43,35 @@ public static class YoloCropHelper
     public const int TileFloats = 3 * TilePlanePixels;
     public const float DefaultConfidenceFloor = 0.05f;
     private const float EdgeMarginPx = 6.0f;
-    private const double MinArrowRadiusPx = 96.0;
-    private const double MaxArrowRadiusPx = 255.0;
     private const double NmsDistancePx = 30.0;
+
+    /// <summary>The turret sight scales the HUD reader recognizes, the standard sight first.</summary>
+    public static ReadOnlySpan<double> SupportedSightScales => [1.0, 1.6, 1.85, 2.1];
+
+    // The bearing arrow orbits the capture center 108-156 px out at the standard sight, in proportion at larger ones.
+    private const double ArrowOrbitMinPx = 108.0;
+    private const double ArrowOrbitMaxPx = 156.0;
+    // The decoder does not know the active scale. Its margin keeps arrows the evaluator may accept at any scale.
+    private const double ArrowDecodeMarginPx = 12.0;
+
+    /// <summary>The radius band, in capture pixels from the center, where the bearing arrow orbits at <paramref name="sightScale"/>.</summary>
+    public static (double Min, double Max) ArrowOrbitRadius(double sightScale) =>
+        (ArrowOrbitMinPx * sightScale, ArrowOrbitMaxPx * sightScale);
+
+    /// <summary>The band the decoder keeps arrows in: every supported scale's orbit plus a margin.</summary>
+    public static (double Min, double Max) DecodedArrowRadius
+    {
+        get
+        {
+            double min = double.MaxValue, max = 0;
+            foreach (double scale in SupportedSightScales)
+            {
+                var (low, high) = ArrowOrbitRadius(scale);
+                (min, max) = (Math.Min(min, low), Math.Max(max, high));
+            }
+            return (min - ArrowDecodeMarginPx, max + ArrowDecodeMarginPx);
+        }
+    }
 
     /// <summary>
     /// Computes the clamped top-left origin of a native 1:1 512x512 crop centered on (<paramref name="centerX"/>, <paramref name="centerY"/>).
@@ -98,7 +127,25 @@ public static class YoloCropHelper
         {
             var srcRow = frame.Slice((top + y) * width + left, CropSize);
             int dstRow = y * CropSize;
-            for (int x = 0; x < CropSize; x++)
+            int x = 0;
+            if (Vector256.IsHardwareAccelerated)
+            {
+                var channel = Vector256.Create(255);
+                var unit = Vector256.Create(scale);
+                ref int source = ref MemoryMarshal.GetReference(srcRow);
+                ref float red = ref MemoryMarshal.GetReference(rPlane);
+                ref float green = ref MemoryMarshal.GetReference(gPlane);
+                ref float blue = ref MemoryMarshal.GetReference(bPlane);
+                for (; x <= CropSize - Vector256<int>.Count; x += Vector256<int>.Count)
+                {
+                    var pixel = Vector256.LoadUnsafe(ref source, (nuint)x);
+                    nuint at = (nuint)(dstRow + x);
+                    (Vector256.ConvertToSingle(Vector256.ShiftRightLogical(pixel, 16) & channel) * unit).StoreUnsafe(ref red, at);
+                    (Vector256.ConvertToSingle(Vector256.ShiftRightLogical(pixel, 8) & channel) * unit).StoreUnsafe(ref green, at);
+                    (Vector256.ConvertToSingle(pixel & channel) * unit).StoreUnsafe(ref blue, at);
+                }
+            }
+            for (; x < CropSize; x++)
             {
                 int pixel = srcRow[x];
                 rPlane[dstRow + x] = ((pixel >> 16) & 255) * scale;
@@ -126,6 +173,7 @@ public static class YoloCropHelper
             return [];
 
         var raw = new List<NeuralHudDetection>(16);
+        var (minArrowRadius, maxArrowRadius) = DecodedArrowRadius;
         int strideBatch = channels * numAnchors;
         bool multiTile = batchCount > 1;
         double halfW = frameWidth * 0.5;
@@ -161,7 +209,7 @@ public static class YoloCropHelper
                 {
                     double rx = gx - halfW, ry = gy - halfH;
                     double rad = Math.Sqrt(rx * rx + ry * ry);
-                    if (rad < MinArrowRadiusPx || rad > MaxArrowRadiusPx) continue;
+                    if (rad < minArrowRadius || rad > maxArrowRadius) continue;
                 }
 
                 double size = Math.Max(wSpan[a], hSpan[a]);

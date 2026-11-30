@@ -12,7 +12,7 @@ public class TurretSteeringTests
     private TurretGunner Start(TrackingMode mode)
     {
         var gunner = new TurretGunner(new FakeJoystick(), () => _sight, () => _focused, mode);
-        gunner.SetModes(track: true, autoFire: false, attention: false);
+        gunner.SetModes(track: true, autoFire: false);
         return gunner;
     }
 
@@ -60,12 +60,12 @@ public class TurretSteeringTests
     public void ProductionReleasesFireOnTheFirstIdleFrameEvenWhileHoldingTheTurn()
     {
         var gunner = Start(TrackingMode.Production);
-        gunner.SetModes(track: true, autoFire: true, attention: false);
+        gunner.SetModes(track: true, autoFire: true);
         Assert.True(Frame(gunner, 0, TargetCue.Brackets, AimRing.Green, 0.5).Firing);
         Assert.True(Frame(gunner, 50, TargetCue.None, AimRing.Green).Firing);
         var faded = Frame(gunner, 100, TargetCue.None, AimRing.Idle);
         Assert.Equal((SteeringState.HoldingTurn, false), (faded.Steering, faded.Firing));
-        gunner.SetModes(false, false, false);
+        gunner.SetModes(false, false);
         var stopped = gunner.Update();
         Assert.Equal((SteeringState.Neutral, 0d, 0d), (stopped.Steering, stopped.StickX, stopped.StickY));
     }
@@ -77,14 +77,14 @@ public class TurretSteeringTests
         bool fail = false;
         var gunner = new TurretGunner(stick, () => fail ? throw new InvalidOperationException("capture failed") : _sight,
             () => true);
-        gunner.SetModes(track: true, autoFire: true, attention: false);
+        gunner.SetModes(track: true, autoFire: true);
         Frame(gunner, 0, TargetCue.DirectionArrow, AimRing.Green, 0.5);
         fail = true;
         for (int i = 0; i < 3; i++)
             Assert.Throws<InvalidOperationException>(() => gunner.Update());
 
         Assert.Equal(["X=0.5", "Y=0.25", "button 1 down", "button 1 up", "X=0", "Y=0"], stick.Events);
-        Assert.Equal((TargetCue.None, false, false), gunner.Status);
+        Assert.Equal((TargetCue.None, false), gunner.Status);
         fail = false;
         _sight = default;
         var miss = gunner.Update();

@@ -47,7 +47,7 @@ public sealed class LocalAgentControls
                 }
                 if (keyboardControls is not null)
                     keyboardControls.CycleUnreachableEnabled = Features.IsActive(CycleUnreachable);
-                gunner.SetModes(Features.IsActive(Track), Features.IsActive(Fire), attention: false);
+                gunner.SetModes(Features.IsActive(Track), Features.IsActive(Fire));
                 if (!_walking && Walk.Enabled)
                 {
                     joystick.SetAxis(JoystickAxis.Y, 1);

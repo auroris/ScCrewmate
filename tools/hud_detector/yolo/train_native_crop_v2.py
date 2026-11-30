@@ -100,6 +100,14 @@ def mine_live_run_diag(
         return
 
     tag = run_stem.name.split("-")[2]  # e.g., 014348
+    candidates = collect_diag_candidates(run_stem, diag_path)
+    emit_live_candidates(tag, *candidates, img_dir, lbl_dir, rng, counts,
+                         max_brackets=max_brackets, max_arrows=max_arrows, max_hardnegs=max_hardnegs,
+                         min_frame_gap=min_frame_gap)
+
+
+def collect_diag_candidates(run_stem: Path, diag_path: Path) -> tuple[list, list, list, list]:
+    """Candidate frames of one diag-logged run (the rules tools/hud_detector/curation/common.assign_role mirrors)."""
     brk_candidates = []
     arrow_candidates = []
     red_bar_candidates = []
@@ -141,6 +149,28 @@ def mine_live_run_diag(
             # 4. Idle frames for cockpit MFD / radar / chat / background hard negatives
             elif r["ring"] == "Idle" and cue == "None":
                 idle_candidates.append((fnum, shot_path))
+    return brk_candidates, arrow_candidates, red_bar_candidates, idle_candidates
+
+
+def emit_live_candidates(
+    tag: str,
+    brk_candidates: list,
+    arrow_candidates: list,
+    red_bar_candidates: list,
+    idle_candidates: list,
+    img_dir: Path,
+    lbl_dir: Path,
+    rng: np.random.Generator,
+    counts: dict,
+    max_brackets: int = 320,
+    max_arrows: int = 90,
+    max_hardnegs: int = 160,
+    min_frame_gap: int = 25,
+    redbar_gap: int = 10,
+    idle_gap: int = 40,
+) -> None:
+    """Crop and label candidate frames. Bracket tuples may carry an 8th element, the marker colour
+    (default red); a None scale tries the 1.6x and 1.0x arrow rings."""
 
     def subsample_spaced(items: list, limit: int, gap: int) -> list:
         picked = []
@@ -155,10 +185,12 @@ def mine_live_run_diag(
         return picked
 
     # --- Brackets from live runs ---
-    for fnum, shot_path, gx, gy, scale, sx, sy in subsample_spaced(brk_candidates, max_brackets, min_frame_gap):
+    for item in subsample_spaced(brk_candidates, max_brackets, min_frame_gap):
+        fnum, shot_path, gx, gy, scale, sx, sy = item[:7]
+        color = item[7] if len(item) > 7 and item[7] in ("red", "white") else "red"
         rgb = np.asarray(Image.open(shot_path).convert("RGB"))
-        style = "enlarged" if scale > 1.1 else "standard"
-        w, h = estimate_bracket_box(rgb, int(gx), int(gy), "red", style)
+        style = "enlarged" if (scale or 1.6) > 1.1 else "standard"
+        w, h = estimate_bracket_box(rgb, int(gx), int(gy), color, style)
         # Skip giant full-windshield capital ships (>380 px) that don't fit cleanly inside a 512x512 crop
         if w > 380 or h > 380:
             continue
@@ -168,6 +200,9 @@ def mine_live_run_diag(
         if mapped:
             stem = f"live_{tag}_f{fnum:06d}"
             save_crop(img_dir, lbl_dir, f"{stem}_brk", patch, mapped)
+            if color == "white":
+                counts["live_brk_white_native"] += 1
+                continue
             counts["live_brk_red"] += 1
             # Every 3rd live bracket also contributes a white-recolored native crop so white HUD stays strong!
             if counts["live_brk_red"] % 3 == 0:
@@ -178,9 +213,14 @@ def mine_live_run_diag(
     # --- Arrows from live runs ---
     for fnum, shot_path, ux, uy, scale, sx, sy in subsample_spaced(arrow_candidates, max_arrows, min_frame_gap):
         rgb = np.asarray(Image.open(shot_path).convert("RGB"))
-        if is_red_sight_bar_frame(rgb, sx, sy, scale):
-            continue
-        snapped = snap_arrow_center(rgb, ux, uy, scale)
+        snapped = None
+        for try_scale in ([scale] if scale else [1.6, 1.0]):
+            if is_red_sight_bar_frame(rgb, sx, sy, try_scale):
+                break
+            snapped = snap_arrow_center(rgb, ux, uy, try_scale)
+            if snapped is not None:
+                scale = try_scale
+                break
         if snapped is None:
             continue
         ax, ay = snapped
@@ -198,16 +238,16 @@ def mine_live_run_diag(
             counts["live_arr_rot"] += 1
 
     # --- Targeted red/orange crosshair bar hard negatives (stops bottom-stop self-locking!) ---
-    for fnum, shot_path, cx, cy, scale, sx, sy in subsample_spaced(red_bar_candidates, max_hardnegs // 2, 10):
+    for fnum, shot_path, cx, cy, scale, sx, sy in subsample_spaced(red_bar_candidates, max_hardnegs // 2, redbar_gap):
         rgb = np.asarray(Image.open(shot_path).convert("RGB"))
-        if not is_red_sight_bar_frame(rgb, sx, sy, scale):
+        if not any(is_red_sight_bar_frame(rgb, sx, sy, s) for s in ([scale] if scale else [1.6, 1.0])):
             continue
         patch, _ = extract_crop(rgb, int(cx), int(cy), [])
         save_crop(img_dir, lbl_dir, f"live_{tag}_f{fnum:06d}_redbar_neg", patch, [])
         counts["live_redbar_hardneg"] += 1
 
     # --- Cockpit MFD / radar / chat hard negatives from verified Idle+None frames ---
-    for fnum, shot_path in subsample_spaced(idle_candidates, max_hardnegs // 2, 40):
+    for fnum, shot_path in subsample_spaced(idle_candidates, max_hardnegs // 2, idle_gap):
         rgb = np.asarray(Image.open(shot_path).convert("RGB"))
         # Sample bottom-left MFD, bottom-center radar console, bottom-right MFD, or top-left ship hologram
         anchors = [(260, 820), (960, 820), (1660, 820), (260, 260), (1660, 260)]
@@ -290,11 +330,66 @@ def mine_ac_csv_run(
             counts["ac1x_arr_rot"] += 1
 
 
-def prepare_v2_dataset(archive: Path, manifest: Path, out_dir: Path) -> Path:
+def mine_frames_manifest(frames_manifest: Path, archive: Path, img_dir: Path, lbl_dir: Path,
+                         rng: np.random.Generator, counts: dict) -> None:
+    """Crop and label the frames chosen by tools/hud_detector/curation/curate.py (already capped and spaced)."""
+    by_run: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    with frames_manifest.open(newline="", encoding="utf-8") as stream:
+        for r in csv.DictReader(stream):
+            shot = archive / r["png"]
+            if not shot.exists():
+                counts["manifest_missing_png"] += 1
+                continue
+            fnum = int(r["frame"])
+            scale = float(r["scale"]) if r.get("scale") else None
+            sx = int(float(r["sx"])) if r.get("sx") else None
+            sy = int(float(r["sy"])) if r.get("sy") else None
+            lists = by_run[r["tag"]]
+            if r["role"] == "bracket":
+                lists["brk"].append((fnum, shot, float(r["label_x"]), float(r["label_y"]), scale, sx, sy, r.get("color") or "red"))
+            elif r["role"] == "arrow":
+                lists["arr"].append((fnum, shot, float(r["ux"]), float(r["uy"]), scale, sx, sy))
+            elif r["role"] == "redbar_neg":
+                lists["bar"].append((fnum, shot, float(r["label_x"]), float(r["label_y"]), scale, sx, sy))
+            elif r["role"] == "idle_neg":
+                lists["idle"].append((fnum, shot))
+    for tag, lists in sorted(by_run.items()):
+        brk, arr, bar, idle = (sorted(lists[k], key=lambda t: t[0]) for k in ("brk", "arr", "bar", "idle"))
+        emit_live_candidates(tag, brk, arr, bar, idle, img_dir, lbl_dir, rng, counts,
+                             max_brackets=len(brk), max_arrows=len(arr),
+                             max_hardnegs=2 * max(len(bar), len(idle)), min_frame_gap=0, redbar_gap=0, idle_gap=0)
+
+
+def regression_exclusions(archive: Path, regression: Path) -> tuple[set[str], set[tuple[str, int]]]:
+    """SHA-256 values and (path, frame) keys of the frozen regression set."""
+    if not regression.exists():
+        return set(), set()
+    images = json.loads(regression.read_text(encoding="utf-8")).get("images", [])
+    return {i["sha256"] for i in images}, {(i["path"], int(i["frame"])) for i in images}
+
+
+def frame_sha256(archive: Path, path: str, frame: int) -> str:
+    import hashlib
+
+    full = archive / path
+    if full.suffix == ".bgr":
+        size = WIDTH * HEIGHT * 4 + 16
+        with full.open("rb") as stream:
+            stream.seek((frame - 1) * size)
+            return hashlib.sha256(stream.read(size)).hexdigest()
+    return hashlib.sha256(full.read_bytes()).hexdigest()
+
+
+def prepare_v2_dataset(archive: Path, manifest: Path, out_dir: Path, frames_manifest: Path | None = None,
+                       regression: Path | None = None) -> Path:
     rows = read_labels(archive, manifest)
     by_frame: dict[tuple[str, str, int], list[dict]] = defaultdict(list)
+    frozen_sha, frozen_keys = regression_exclusions(archive, regression) if regression else (set(), set())
     for row in rows:
         if row["split"] in ("train", "validation"):
+            if row["split"] == "train" and (frozen_keys or frozen_sha) and (
+                    (row["path"], row["frame"]) in frozen_keys or frame_sha256(archive, row["path"], row["frame"]) in frozen_sha):
+                continue  # a reviewed frame was later frozen into the regression set
             by_frame[(row["split"], row["path"], row["frame"])].append(row)
 
     if out_dir.exists():
@@ -387,6 +482,10 @@ def prepare_v2_dataset(archive: Path, manifest: Path, out_dir: Path) -> Path:
     # 2. Mine new live multi-ship combat runs (strictly excluding held-out 040731!)
     train_img_dir = out_dir / "images" / "train"
     train_lbl_dir = out_dir / "labels" / "train"
+    if frames_manifest is not None:
+        # Curated selection from curate.py replaces the hard-coded run list below.
+        mine_frames_manifest(frames_manifest, archive, train_img_dir, train_lbl_dir, rng, counts)
+        return write_dataset_yaml(out_dir, counts)
     runs_dir = archive / "runs"
     mine_live_run_diag(runs_dir / "turret-20261129-014348-6023752Z-production", train_img_dir, train_lbl_dir, rng, counts,
                        max_brackets=360, max_arrows=100, max_hardnegs=180, min_frame_gap=25)
@@ -396,7 +495,10 @@ def prepare_v2_dataset(archive: Path, manifest: Path, out_dir: Path) -> Path:
                        max_brackets=40, max_arrows=25, max_hardnegs=50, min_frame_gap=10)
     mine_ac_csv_run(runs_dir / "turret-20261129-004157-8426604Z-production", train_img_dir, train_lbl_dir, rng, counts,
                     max_brackets=120, max_arrows=70)
+    return write_dataset_yaml(out_dir, counts)
 
+
+def write_dataset_yaml(out_dir: Path, counts: dict) -> Path:
     yaml_path = out_dir / "dataset.yaml"
     yaml_path.write_text(
         f"path: {out_dir.resolve().as_posix()}\n"
@@ -418,10 +520,31 @@ def main() -> None:
     parser.add_argument("--model", default=str(ROOT / "captures/hud-detector/yolo/yolo11n.pt"))
     parser.add_argument("--epochs", type=int, default=65)
     parser.add_argument("--batch", type=int, default=32)
+    parser.add_argument("--frames-manifest", type=Path,
+                        help="curated live-run frames from tools/hud_detector/curation/curate.py; replaces the hard-coded run list")
+    parser.add_argument("--regression", type=Path, default=ROOT / "tools/hud_detector/regression_set.json",
+                        help="frozen regression set whose frames never enter training (applied with --frames-manifest or --exclude-regression)")
+    parser.add_argument("--exclude-regression", action="store_true",
+                        help="also drop frozen frames in the legacy hard-coded mode")
+    parser.add_argument("--prepare-only", action="store_true", help="build the dataset and stop before training")
     args = parser.parse_args()
 
     dataset_dir = args.out / "dataset"
-    yaml_path = prepare_v2_dataset(args.archive, args.manifest, dataset_dir)
+    use_regression = args.frames_manifest is not None or args.exclude_regression
+    yaml_path = prepare_v2_dataset(args.archive, args.manifest, dataset_dir, args.frames_manifest,
+                                   args.regression if use_regression else None)
+    provenance = {
+        "labels_manifest": str(args.manifest),
+        "frames_manifest": str(args.frames_manifest) if args.frames_manifest else "legacy hard-coded runs",
+        "frames_manifest_sha256": file_sha256(args.frames_manifest) if args.frames_manifest else None,
+        "regression_set": str(args.regression) if use_regression else None,
+        "regression_digest": json.loads(args.regression.read_text(encoding="utf-8")).get("digest")
+        if use_regression and args.regression.exists() else None,
+        "base_model": args.model, "epochs": args.epochs, "batch": args.batch,
+    }
+    (args.out / "provenance.json").write_text(json.dumps(provenance, indent=1) + "\n", encoding="utf-8")
+    if args.prepare_only:
+        return
 
     from ultralytics import YOLO
 
@@ -457,7 +580,22 @@ def main() -> None:
     onnx_file = best.export(format="onnx", imgsz=CROP, opset=17, simplify=False, dynamic=True)
     target_onnx = args.out / "hud-yolo11n-crop512-v2.onnx"
     Path(onnx_file).replace(target_onnx)
-    print(f"Exported dynamic-batch native crop ONNX v2: {target_onnx} ({target_onnx.stat().st_size:,} bytes)", flush=True)
+    provenance["onnx"] = str(target_onnx)
+    provenance["onnx_sha256"] = file_sha256(target_onnx)
+    (args.out / "provenance.json").write_text(json.dumps(provenance, indent=1) + "\n", encoding="utf-8")
+    print(f"Exported dynamic-batch native crop ONNX v2: {target_onnx} ({target_onnx.stat().st_size:,} bytes, "
+          f"sha256 {provenance['onnx_sha256']})", flush=True)
+    print("Next: python tools/hud_detector/curation/gate.py --candidate", target_onnx, flush=True)
+
+
+def file_sha256(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 if __name__ == "__main__":

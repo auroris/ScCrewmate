@@ -17,41 +17,13 @@ public class JoystickTests
 {
     private static readonly Func<TimeSpan, Task> NoDelay = _ => Task.CompletedTask;
 
-    [Theory]
-    [InlineData(RemoteCommand.TargetNearest, "button 4 down,button 4 up")]
-    [InlineData(RemoteCommand.TargetUnderCursor, "button 2 down,button 2 up")]
-    [InlineData(RemoteCommand.Untarget, "button 3 down,button 3 up")]
-    public async Task JoystickTargetingTapsTheMappedButton(RemoteCommand action, string expected)
-    {
-        var joystick = new FakeJoystick();
-
-        await new JoystickTargeting(joystick, NoDelay).TapAsync(action);
-
-        Assert.Equal(expected, string.Join(",", joystick.Events));
-    }
-
-    [Fact]
-    public async Task ReceiverUsesWhicheverTargetingOutputItIsGiven()
-    {
-        var joystick = new FakeJoystick();
-        var receiver = new KeyMirrorReceiver(
-            new JoystickTargeting(joystick, NoDelay), new FakeForeground(), WindowMatcher.Parse("Star Citizen"))
-        {
-            Active = true,
-        };
-
-        Assert.True(await receiver.HandleAsync(RemoteCommand.Untarget));
-
-        Assert.Equal(["button 3 down", "button 3 up"], joystick.Events);
-    }
-
     [Fact]
     public void ControlMapGivesEachControlItsOwnAxisOrButton()
     {
         Assert.All(ControlMap.All, control => Assert.True(control.Axis is null != control.Button is null));
         Assert.Equal(ControlMap.All.Count, ControlMap.All.Select(control => control.Describe()).Distinct().Count());
         Assert.Equal(ControlMap.All.Count, ControlMap.All.Select(control => control.Id).Distinct().Count());
-        Assert.Equal(5, ControlMap.ButtonCount);
+        Assert.Equal(1, ControlMap.ButtonCount);
     }
 
     [Theory]
@@ -106,7 +78,7 @@ public class JoystickTests
 
         var lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(ControlMap.All.Count, lines.Length);
-        Assert.Contains("[6] Turret yaw (left / right)", lines[5]);
-        Assert.EndsWith("X axis", lines[5]);
+        Assert.Contains("[2] Turret yaw (left / right)", lines[1]);
+        Assert.EndsWith("X axis", lines[1]);
     }
 }

@@ -109,3 +109,90 @@ dotnet run --project tools/hud_detector/Replay/HudReplay.csproj -c Release -- ca
 `--detector yolo` selects the live YOLO-only mode. Use `--model <path>` to supply a different ONNX model for hybrid or YOLO. Both modes require a loadable model. Replay prints the model path and execution provider at startup. Every output row records the selected `Detector` and whether the returned cue came from YOLO (`NeuralDetection`). The `--corners` feature export defaults to rules.
 
 Use `captures/regression/partial-corners-reviewed.csv` for the seven visually reviewed box centers and the tracer-over-chat control. The full replay also includes frames without position annotations. The HUD unit tests use the separate `captures/fixtures/` crops.
+
+## Retraining the YOLO crop model without regressions
+
+The bundled `src/ScCrewmate.Agent/models/hud-yolo11n-crop512.onnx` (SHA-256 `f27ee7de1a68…`) is the output of `yolo/train_native_crop_v2.py`, renamed from `hud-yolo11n-crop512-v2.onnx`. That script trains on two kinds of label:
+
+- **Reviewed labels.** Hand-reviewed points from `captures/hud-detector/comparison/development-labels.csv` (`train` split; `validation` picks the checkpoint).
+- **Pseudo-labels.** Mined from four hard-coded runs by reading each run's `-diag.jsonl`:
+  - box centres the rules reader measured (`960 + sx + tx`, `540 + sy + ty`, never a YOLO-supplied cue);
+  - arrows snapped from red pixels along the logged bearing;
+  - red traverse-limit bars and idle cockpit crops as hard negatives.
+
+  The miner only sees PNGs named in the diag `shot` field, so it never uses the `tracked` half of a loss pair.
+
+The scripts in `curation/` turn the whole capture archive into a deduplicated training manifest and keep a frozen regression set out of training. The workflow has four steps.
+
+```powershell
+# 1. Index every run PNG with its CSV/diag fields, SHA-256 and a 256-bit difference hash (incremental).
+python tools/hud_detector/curation/index_runs.py
+# 2. Pick a balanced, deduplicated training manifest that excludes the regression set.
+python tools/hud_detector/curation/curate.py
+# 3. Train from the manifest instead of the hard-coded runs (add --prepare-only to inspect the crops first).
+python tools/hud_detector/yolo/train_native_crop_v2.py --frames-manifest captures/datasets/train-manifest.csv --out captures/hud-detector/yolo_crop512_v3
+# 4. Gate the new model against the committed one; exit code 1 means a regression.
+python tools/hud_detector/curation/gate.py --candidate captures/hud-detector/yolo_crop512_v3/hud-yolo11n-crop512-v2.onnx
+```
+
+Run the scripts with the repository's `.venv` (Python 3.12 with numpy, Pillow, OpenCV, onnxruntime-gpu, torch and ultralytics). Generated files go to the Git-ignored `captures/datasets/`. The only committed output is `tools/hud_detector/regression_set.json`.
+
+### Index
+
+The index has one row per PNG. Each row records:
+
+- the capture category from the file name (`acquired`, `tracked`, `lost`, `combat`, `idle`, `unseen` or `jump`);
+- the ring, cue, sight scale, marker colour, YOLO flag and limit flag for that frame;
+- the distance to the nearest frame where YOLO supplied the cue;
+- any reviewed label;
+- the file's SHA-256 and difference hash.
+
+Runs logged before the diagnostic JSONL existed carry no sight scale unless `common.KNOWN_RUN_SCALES` lists them.
+
+### Curate
+
+The curator gives each frame the role the v2 miner would give it, with two stricter rules:
+
+- frames whose cue came from YOLO are skipped, because their labels would be circular;
+- `jump` frames, where the stick stepped sharply between two box readings, are skipped because they are often misreads.
+
+It then strips anything that could leak into evaluation:
+
+- every frozen frame and the frames within its guard band (30 frames by default);
+- near-duplicates of frozen frames;
+- the hold-out runs;
+- every run used by reviewed validation, sequence or test labels.
+
+Within each stratum (role × category × sight scale × colour), it takes the hardest frames first. Hard frames are lost, acquired and jump frames, frames next to a YOLO fallback, traverse-limit, temporal and continued boxes, and any frames where two `HudReplay` outputs passed with `--replay` disagree. It skips byte duplicates, frames closer than `--min-gap`, and near-duplicates that carry the same label. It caps each stratum (`--cap`, default 120) and each run's share of it (`--run-share`, default 0.5). `train-manifest.summary.json` records what was kept and why the rest was dropped.
+
+### Regression set
+
+`curation/regression_set.py` maintains the frozen set in two parts:
+
+- **Reviewed frames.** The existing benchmark: the `test`, `validation` and `sequence` labels, plus anything you add.
+- **Pseudo frames.** A stratified sample from runs the committed model never trained on. It leaves out traverse-limit, temporal-box and continued-box readings. Idle negatives come only from `idle` captures with no YOLO detection within 30 frames.
+
+The JSON stores each image's SHA-256, difference hash and labels, and hard-links the image into `captures/datasets/regression-set/images/`, so the set survives a cleanup of `captures/runs`. Its commands:
+
+- `freeze --extend` adds frames from new runs without changing existing entries.
+- `add --labels review.csv --reason "…"` adds reviewed hard cases. The CSV uses the `development-labels.csv` columns.
+- `export-review` writes `review.csv` and numbered contact sheets for checking pseudo labels. Edit the CSV and feed it back with `add`, which marks those frames as reviewed.
+- `remove --ids …` drops unusable frames.
+- `verify` re-links any missing images and fails if one is gone.
+
+Pseudo labels inherit the rules reader's mistakes. A pseudo "absent" frame in particular can hide a box the reader missed, so review them before relying on those strata.
+
+### Gate
+
+`curation/gate.py` runs the 12-tile native sweep from `yolo/evaluate_native_crop.py` with both models on every frozen frame, at the production acquire thresholds read from `TurretHud.Yolo.cs`. The agent drops arrows whenever brackets pass their threshold, and the gate does the same. It scores each frame with `compare.classify`: an arrow within 12° and 36 px, a bracket centre within 24 px.
+
+Results are reported per stratum: the source × cue strata, plus splits by split, scale, colour and category. A stratum fails when, beyond `max(1, 3 %)`, the candidate does any of the following compared with the baseline:
+
+- finds fewer markers;
+- misplaces more;
+- raises more false alarms;
+- has a median centre error more than 3 px (brackets) or 2° (arrows) higher.
+
+False alarms on pseudo-absent frames are reported but fail only with `--pseudo-absent-fails`.
+
+The report goes to `captures/datasets/gate/gate-<candidate>-vs-<baseline>.json`. It holds both models' SHA-256, the regression-set digest and every changed outcome, and a line is appended to `history.jsonl`. Detections are cached per model hash. `train_native_crop_v2.py` writes `provenance.json` beside the ONNX file, with the manifest hash, the regression digest and the ONNX hash.

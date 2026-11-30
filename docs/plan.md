@@ -12,11 +12,12 @@ work, and the order in which the features are built.
 | Recenter the idle turret | Agent | Keyboard, mouse and gunner output | Hold C for five seconds after each minute without operator input, steering or firing. |
 | Acquire nearest hostile | Agent | Screen | Tap 5 after one second without a selected contact, then retry at most once every five seconds. |
 | Walk forward | Agent | Local keyboard | Up Arrow toggles positive vJoy Y while on foot. |
-| Up-arrow autorun | Remote | Keyboard | Up arrow starts holding W in the focused window. A second press releases it. |
-| Toggle gunner | Agent | Local keyboard | Left Arrow enables or disables tracking and green-ring firing together. The operator selects the target in the game. |
+| Toggle gunner | Agent | Local keyboard | Left Arrow enables or disables tracking, green-ring firing and unreachable-target cycling together. The operator selects the target in the game. |
+| Cycle unreachable targets | Agent | Screen and gunner output | Tap 5 for the next hostile after sustained traverse-limit bars or a stuck slew. |
+| Diagnostic clip | Agent | Local keyboard | Right Arrow records 10 seconds of raw frames and per-frame detail. |
 | Turret gate | Agent | Manual switch, later telemetry | Turret features act only while the alt sits in a turret. |
-| Position | Agent or remote | Screen | Read the coordinates from the debug overlay, or send `/showlocation` and read the clipboard. Confirm which works on the current build first. |
-| Store terminals | Remote | Screen | Recognise the item and price text on a terminal and store it in SQLite. |
+| Position | Agent | Screen | Read the coordinates from the debug overlay, or send `/showlocation` and read the clipboard. Confirm which works on the current build first. |
+| Store terminals | Not yet assigned | Screen | Recognise the item and price text on a terminal and store it in SQLite. |
 
 ## Turret steering
 
@@ -56,22 +57,22 @@ limiter, `Turret E.S.P.`, and `VJoy - Show / Hide (Toggle)` for the HUD indicato
 
 ## Architecture
 
-The agent runs on the alt PC, where it listens for the two local arrow keys, captures the
-game window and feeds vJoy. Its network receiver is disabled. The optional remote runs
-on the main PC for keyboard autorun.
+The agent runs on the alt PC, where it listens for the local arrow keys, captures the
+game window and feeds vJoy. It needs nothing from the main PC. The earlier main-PC remote,
+its keyboard autorun and its UDP link to the agent were removed.
 
-Both programs build their feature list on `ScCrewmate.Core`. A feature implementation
+The agent builds its feature list on `ScCrewmate.Core`. A feature implementation
 subscribes to `FeatureSet.ActiveChanged` and starts or stops its work when the event fires.
 The event covers the user's switch and the turret gate together.
 
-`ISeatGate` supplies the turret state. `ManualSeatGate` is the console's `T` switch. A
-telemetry-backed gate replaces it when the service is reachable.
+`ISeatGate` supplies the turret state. `ManualSeatGate` is set by Left Arrow and by the
+console's `T` switch. A telemetry-backed gate replaces it when the service is reachable.
 
 ## Milestones
 
 1. **Console and feature switches.** Done: both programs list and toggle their features.
-2. **Local input.** Agent uses Up Arrow for walking and Left Arrow for the gunner.
-   Remote has its own keyboard autorun. The on-foot Y binding was confirmed in game.
+2. **Local input.** Agent uses Up Arrow for walking, Left Arrow for the gunner and Right
+   Arrow for diagnostic clips. The on-foot Y binding was confirmed in game.
 3. **Auto-fire.** Implemented with window capture and a bright-green circumference check.
    The supplied HUD screenshots exercise the firing decision.
 4. **Tracking and recenter.** A live steering-only trial followed a moving ship's direction
@@ -100,10 +101,11 @@ The stream carries no target, lock, turret angle, position vector, shop or inven
 and the action list has no weapon fire or targeting entries. Those features stay on screen
 reading and keyboard input.
 
-`ScCrewmate.Telemetry` already reads the service's schema from `Bin64\StarCitizen.exe` and
-decodes messages to JSON by field name, so new fields appear without a code change. It is
-covered by tests against synthetic descriptors. It has yet to be run against a game
-executable or a live stream.
+`ScCrewmate.Telemetry` is written to read the service's schema from `Bin64\StarCitizen.exe`
+and decode messages to JSON by field name, so new fields would appear without a code change.
+It is covered by tests against synthetic descriptors only. It has never been run against a
+game executable or a live stream, nothing outside the tests references it, and it has no
+gRPC client yet.
 
 Useful additions once the service is reachable: alerts when the alt's hunger, thirst, oxygen
 or health runs low, and switching features off on a seat-leave event.

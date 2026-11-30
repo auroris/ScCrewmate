@@ -19,12 +19,7 @@ public static class VirtualKeys
     public const int A = 0x41;
     public const int D = 0x44;
     public const int S = 0x53;
-    public const int T = 0x54;
     public const int W = 0x57;
-    public const int LeftShift = 0xA0;
-    public const int RightShift = 0xA1;
-    public const int LeftControl = 0xA2;
-    public const int RightControl = 0xA3;
 }
 
 /// <summary>Keyboard scan codes for the keys ScCrewmate presses. Games read scan codes.</summary>
@@ -33,8 +28,6 @@ public static class ScanCodes
     public const ushort C = 0x2E;
     public const ushort D5 = 0x06;
     public const ushort W = 0x11;
-    public const ushort T = 0x14;
-    public const ushort LeftAlt = 0x38;
 }
 
 /// <summary>Presses and releases keys in the focused window.</summary>

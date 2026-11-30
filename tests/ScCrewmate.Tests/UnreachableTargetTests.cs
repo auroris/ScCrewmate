@@ -244,7 +244,7 @@ public sealed class UnreachableTargetTests
         };
         var gunner = new TurretGunner(stick, () => sight with { CapturedAt = _clock.Milliseconds + 1 },
             () => true, keyboardControls: _keys);
-        gunner.SetModes(track: true, autoFire: true, attention: false);
+        gunner.SetModes(track: true, autoFire: true);
 
         for (int ms = 0; ms <= 1_200; ms += 100)
         {

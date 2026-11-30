@@ -29,7 +29,6 @@ public sealed class LocalAgentControlsTests
         _local.OnKey(new(VirtualKeys.Up, true));
         _local.OnKey(new(VirtualKeys.Up, true));
         _local.OnKey(new(VirtualKeys.Up, false));
-        Press(VirtualKeys.T);
         Press(VirtualKeys.D5);
         _gunner.Update();
         Assert.Equal(["Y=1"], _stick.Events);

@@ -718,6 +718,68 @@ public class TurretHudTests
         Assert.False(sight.GreenRing);
     }
 
+    [Fact]
+    public void RecognizesCenterAlignedCyanSelectedContactPanelAtLowerY()
+    {
+        const int width = 1920, height = 1080;
+        var frame = LoadCrop("cleared", width, height);
+        long now = Stopwatch.GetTimestamp();
+        Assert.False(new TurretHud().Read(frame, width, height, now).SelectedContactVisible);
+
+        // Paint cyan FACTION > at (1675, 394) and center-shifted VELOCITY > at (1657, 416), matching turret HUD layout.
+        int cyan = unchecked((int)0xFF_58_D8_F0);
+        (int X, int Y)[] fac = [(1, 5), (6, 7), (10, 4), (14, 9), (17, 8), (21, 2), (25, 8), (30, 0), (33, 2), (36, 7), (39, 5), (49, 5)];
+        (int X, int Y)[] vel = [(1, 5), (5, 3), (8, 3), (14, 2), (19, 2), (24, 2), (27, 5), (33, 2), (38, 7), (43, 2), (46, 0), (51, 7)];
+        foreach (var (dx, dy) in fac) frame[(394 + dy) * width + 1675 + dx] = cyan;
+        foreach (var (dx, dy) in vel) frame[(416 + dy) * width + 1657 + dx] = cyan;
+
+        Assert.True(new TurretHud().Read(frame, width, height, now).SelectedContactVisible);
+    }
+
+    [Fact]
+    public void TracksLargeCapitalShipBoxWithPerspectiveOffsetAndSunlitOrangeClutter()
+    {
+        const int width = 1920, height = 1080;
+        var frame = LoadCrop("cleared", width, height);
+        // Flood cockpit borders with warm sunlit orange/tan (R=145, G=95, B=45) that previously overflowed corner caps.
+        int warmOrange = unchecked((int)0xFF_91_5F_2D);
+        for (int y = 0; y < 320; y++)
+        for (int x = 0; x < 420; x++)
+        {
+            if (((x + y) & 7) == 0) frame[y * width + x] = warmOrange;
+        }
+
+        // Paint a large capital-ship box (~610 px diagonal) with 12 px perspective midpoint offset and a two-line red nameplate.
+        int red = unchecked((int)0xFF_E0_24_20);
+        void Corner(int cx, int cy)
+        {
+            for (int dy = -5; dy <= 5; dy++)
+            for (int dx = -5; dx <= 5; dx++)
+                if (Math.Abs(dx) == 5 || Math.Abs(dy) == 5) frame[(cy + dy) * width + cx + dx] = red;
+        }
+        // Diagonal 1 midpoint: (960, 480), Diagonal 2 midpoint: (964, 492) -> 12 px vertical offset, ~608 px diagonal.
+        Corner(745, 265);
+        Corner(1175, 695);
+        Corner(1179, 277);
+        Corner(749, 707);
+        // Two-line nameplate + range with letter strokes centered under X=962 at Y=820 and Y=838.
+        for (int row = 0; row < 8; row++)
+        for (int stroke = 0; stroke < 20; stroke++)
+        {
+            int sx = 922 + stroke * 4;
+            frame[(816 + row) * width + sx] = red;
+            frame[(816 + row) * width + sx + 1] = red;
+            frame[(834 + row) * width + sx] = red;
+            frame[(834 + row) * width + sx + 1] = red;
+        }
+
+        var sight = new TurretHud(TargetMarkerColor.Red).Read(frame, width, height);
+        Assert.Equal(TargetCue.Brackets, sight.Cue);
+        Assert.NotNull(sight.TargetOffset);
+        Assert.InRange(sight.TargetOffset.Value.X, -15, 15);
+        Assert.InRange(sight.TargetOffset.Value.Y, -75, -35);
+    }
+
     private static string FixtureDirectory()
     {
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)

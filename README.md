@@ -1,23 +1,20 @@
 # ScCrewmate
 
 ScCrewmate is a Star Citizen assistant for a two-PC multibox setup. An alt account sits in a
-ship's turret on the alt PC. Agent reads that client's HUD and uses vJoy to steer and fire.
+ship's turret on the alt PC. `sc-agent` reads that client's HUD and uses vJoy to steer and fire.
 Its walking and gunner hotkeys run locally on the alt.
 
 ScCrewmate is a personal project and is unaffiliated with Cloud Imperium Games.
 
 ## Status
 
-Two console programs list their features and switch them on and off. A feature marked
-`(planned)` toggles in the console and has no behaviour yet; the [plan](docs/plan.md) gives
-the order.
+`sc-agent` is a console program that lists its features and switches them on and off. It
+runs on the alt PC beside the turret client and handles the local walking toggle, hostile
+acquisition, unreachable-target cycling, tracking, green-ring firing, idle recentering and
+Right Arrow diagnostic clips. Reading position is planned; the [plan](docs/plan.md) gives the order.
 
-| Program | Runs on | Working | Planned |
-|---|---|---|---|
-| `sc-remote` | Main PC, beside the keyboard | Up-arrow autorun | Recording store terminals |
-| `sc-agent` | Alt PC, beside the turret client | Local walking toggle, hostile acquisition, tracking, green-ring firing and idle recentering | Reading position |
-
-Agent's UDP receiver is disabled. Select or clear targets directly in the game with your keyboard and mouse.
+Select or clear targets directly in the game with your keyboard and mouse. The earlier main-PC
+remote and its network link were removed because the agent no longer needs them.
 
 ## Run
 
@@ -27,33 +24,34 @@ Build and test with the .NET 11 SDK:
 dotnet test ScCrewmate.slnx
 ```
 
-The Windows .NET 11 SDK includes the Windows Desktop Runtime that the agent uses to
-encode PNG screenshots. Start the agent on the alt PC.
+`dotnet test` builds only the projects the tests reference, so run `dotnet build ScCrewmate.slnx`
+as well to compile the agent. The Windows .NET 11 SDK includes the Windows Desktop Runtime that
+the agent uses to encode PNG screenshots. Start the agent on the alt PC.
 
 ```bash
 dotnet run --project src/ScCrewmate.Agent
 ```
 
-For the separate keyboard autorun on the main PC, start the optional remote:
-
-```bash
-dotnet run --project src/ScCrewmate.Remote
-```
-
-| Program | Option | Default | Purpose |
-|---|---|---|---|
-| `sc-remote` | `--autorun-windows <patterns>` | `Star Citizen;*Moonlight*` | Windows in which up arrow starts autorun. |
-| `sc-remote` | `--game-window <patterns>` | `Star Citizen` | The primary game window for chat tracking. |
-| `sc-agent` | `--controls vjoy` | `vjoy` | Agent uses the virtual joystick for both walking and turret controls. |
-| `sc-agent` | `--vjoy-device <number>` | `1` | The vJoy device to feed. |
-| `sc-agent` | `--bind` | off | Runs the binding helper in place of the console. |
-| `sc-agent` | `--debug` | off | Centers the stick on the first frame with no position cue. |
-| `sc-agent` | `--target-color red`, `white` or `auto` | `red` | Tracks the specified marker color. Use `auto` to accept either color. |
-| `sc-agent` | `--game-window <patterns>` | `Star Citizen` | The game window where Agent accepts the local arrow hotkeys and reads the HUD. |
+| Option | Default | Purpose |
+|---|---|---|
+| `--controls vjoy` | `vjoy` | Agent uses the virtual joystick for both walking and turret controls. |
+| `--vjoy-device <number>` | `1` | The vJoy device to feed. |
+| `--bind` | off | Runs the binding helper in place of the console. |
+| `--debug` | off | Centers the stick on the first frame with no position cue. |
+| `--target-color red`, `white` or `auto` | `red` | Tracks the specified marker color. Use `auto` to accept either color. |
+| `--game-window <patterns>` | `Star Citizen` | The game window where Agent accepts the local arrow hotkeys and reads the HUD. |
+| `--detector auto`, `hybrid`, `yolo` or `rules` | `auto` | HUD reader. See [HUD detector](#hud-detector). |
+| `--model <path>` | bundled model | The YOLO ONNX model to load. |
+| `--record-raw` | off | Also writes every captured frame to a continuous raw `.bgr` file. |
 
 A pattern list separates window titles with semicolons. A pattern matches the whole title,
-and a leading or trailing `*` matches any text. If the Moonlight window's title lacks the
-word "Moonlight", pass its title in `--autorun-windows`.
+and a leading or trailing `*` matches any text.
+
+Quitting with `Q`, pressing Ctrl+C, closing the console window or shutting Windows down
+centers the vJoy axes, releases the fire button and lifts the 5 and C keys. So does a crash on
+any thread. If the turret loop hits an error, it releases the controls, shows the error on the
+tracking and firing lines, and retries on the next frame. The full exception goes to an
+`-errors.log` file beside the turret CSV.
 
 ## Agent controls
 
@@ -61,9 +59,15 @@ With Star Citizen focused on the alt, press **Up Arrow** on foot to hold vJoy Y 
 
 Autorun continues while Star Citizen is open, including when you switch windows or minimize the game. Closing the game releases the walking axis. The movement hotkeys require game focus.
 
-Press **Left Arrow** in the turret to enable tracking and green-ring firing together. A second press disables both and releases the stick and trigger. Switching to the gunner releases any walking hold. Up Arrow is ignored while the turret is active. Holding either arrow counts as one press. Both arrow keys pass through to the game.
+Press **Left Arrow** in the turret to enable tracking, green-ring firing and unreachable-target cycling together. A second press disables all three and releases the stick and trigger. Switching to the gunner releases any walking hold. Up Arrow is ignored while the turret is active.
+
+Press **Right Arrow** to record a 10-second diagnostic clip: raw frames and per-frame detail, kept in memory and written to disk after the clip ends. A second press during a clip extends it. Right Arrow works with the gunner off.
+
+Holding an arrow counts as one press. All three arrow keys pass through to the game.
 
 While the gunner is on, Agent taps the keyboard **5** key (target nearest hostile) after one second with no contact on the turret HUD. Automatic taps are at least five seconds apart, including after a brief reacquisition. A visible contact panel, target marker or green ring preserves the selection. An unreadable HUD or a sustained capture gap restarts the one-second observation.
+
+With unreachable-target cycling on, Agent also taps 5 to move to the next hostile when the selected one cannot be reached. That covers the sight showing its red traverse-limit bars for 1.2 seconds, or strong stick input making no progress toward the target for 2 to 4 seconds. Tracking pauses for 200 ms after each cycle.
 
 After one minute without keyboard input, mouse input, turret steering or firing, Agent holds **C** for five seconds to recenter. It repeats once per minute while idle. New control input ends the hold immediately. Agent's own `5` taps and `C` holds are excluded from the idle timer. Opening chat, switching away from the game or turning the gunner off releases the keys and resets both timers.
 
@@ -74,24 +78,9 @@ The console retains the individual switches for testing.
 | `T` | Set the turret seat manually. Left Arrow handles this switch during normal play. |
 | `1` | Toggle green-ring firing. |
 | `2` | Toggle tracking. |
+| `3` | Toggle unreachable-target cycling. |
 | `K` | Release walking and switch every feature off. |
 | `Q` | Release controls and exit. |
-
-## Autorun
-
-On the main PC, with the remote's `Up arrow toggles holding W` enabled, pressing up arrow in a game or Moonlight window holds
-W, and the console shows `holding W`. The hold ends when you:
-
-- press up arrow again,
-- tap W or press S,
-- move focus to another window, or
-- switch the feature off.
-
-The up arrow press also reaches the game as usual.
-
-While the chat box is open in that window, up arrow, W and S belong to chat and the hold
-continues. Typing a "w" lifts the key, so the remote presses W again 150 ms after chat
-closes. See [Chat](#chat) for how the remote follows the chat box.
 
 ## Turret gunner
 
@@ -170,8 +159,7 @@ labels “Windows 10 (1903 and up).” It crops the window to its client area, u
 available frame, and timestamps it with the compositor's capture time. Steering and firing
 continue when another window has focus as long as the game window is visible and unminimized.
 A 1080p client is read at native resolution. Other client heights are scaled to 1080p for the HUD reader.
-The separate [offline HUD detector experiment](tools/hud_detector/README.md) measures arrow
-and bracket recognition on the saved runs.
+See [HUD detector](#hud-detector) for the YOLO model that supplements these rules.
 
 In the tested LIVE bindings,
 positive vJoy X turns right and positive vJoy Y raises the sight. Start with tracking alone
@@ -215,6 +203,23 @@ the incoming image and keeps polling. The per-frame diagnostic JSONL reports
 cumulative queue rejections in `dropped_pngs` and `dropped_raw_frames`.
 The `shot` field names a PNG only when its queue accepted it.
 
+## HUD detector
+
+By default (`--detector auto`) the agent runs in hybrid mode. The hand-written pixel rules
+described above read the sight, ring and markers first. A YOLO11n model
+(`src/ScCrewmate.Agent/models/hud-yolo11n-crop512.onnx`, run through ONNX Runtime with
+DirectML) looks for the arrow or ship box when the rules find nothing or hold back a new
+reading. While a target is tracked, it searches a 512-pixel crop around the predicted position.
+Otherwise it sweeps the whole frame in tiles, with a short cooldown between sweeps. The rules always
+supply the sight position, the ring color and the traverse-limit bars.
+
+`--detector yolo` uses only the model for markers. `--detector rules` skips the model.
+`--detector hybrid` is `auto` that refuses to start without the model. In `auto` mode a
+missing model falls back to rules. If the model throws during play, Agent switches to rules for
+the rest of the run and reports it in the console.
+
+Training and evaluation scripts for the model live in [tools/hud_detector](tools/hud_detector/README.md).
+
 ## Virtual joystick
 
 With `--controls vjoy` the agent operates the game through a vJoy virtual joystick, which
@@ -233,8 +238,8 @@ Set it up once on the alt PC:
 
 1. Install the vJoy driver from the
    [BrunnerInnovation vJoy releases](https://github.com/BrunnerInnovation/vJoy/releases/tag/v2.2.2.0),
-   the build signed for Windows 10 and 11. Device 1 needs the X and Y axes and at least 5
-   buttons, which the default configuration provides. Change a device in the
+   the build signed for Windows 10 and 11. Device 1 needs the X and Y axes and at least one
+   button, which the default configuration provides. Change a device in the
    `Configure vJoy` program.
 2. Start the binding helper:
 
@@ -257,32 +262,26 @@ dotnet run --project src/ScCrewmate.Agent -- --controls vjoy
 The agent reports a missing driver, a device in use by another program, or a device with
 too few axes or buttons, and exits.
 
-Validation on 25 November 2026, on the alt PC with the BrunnerInnovation vJoy build (driver
-12.55.38.966, listed by Windows as "vJoy Device Driver 2.1.9.1") and Windows 11 build 26300:
-the binding helper held button 4 and pushed the X axis, and the Windows joystick API read
-both changes back from the vJoy device. The game was closed, so binding in the game and
-targeting through the buttons remain to be tried.
+Tested with the BrunnerInnovation vJoy build (driver 12.55.38.966, listed by Windows as
+"vJoy Device Driver 2.1.9.1") on Windows 11 build 26300, with fire, yaw, pitch and on-foot
+Y bound in the LIVE client. Targeting and recentering use the keyboard 5 and C keys, so
+they need no joystick binding.
 
 ## Chat
 
-Enter opens and closes the game's chat box, so the remote follows Enter presses to know when
-you are typing. Escape counts as closing chat. Alt+Enter is left out, because it switches
-between windowed and full screen.
-
-The remote keeps a separate chat state for each window title. Chat in the primary game
-window and chat on the alt, typed through the Moonlight window, are tracked apart.
-
-If the remote's idea of chat ever differs from the game's, switch either remote feature off
-and on again. That marks chat closed in every window.
+Enter opens and closes the game's chat box, so Agent follows Enter presses to know when you
+are typing. Escape counts as closing chat. Alt+Enter is left out, because it switches between
+windowed and full screen. Keystrokes injected by Moonlight count, so chat typed from the main
+PC is followed too. While chat is open, Agent sends no 5 or C keys and WASD leaves walking on.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `src/ScCrewmate.Core` | Features, the turret gate, the text console, and the autorun and targeting-key logic. |
-| `src/ScCrewmate.Windows` | The keyboard listener, key sender, vJoy feeder and focused-window reader. |
-| `src/ScCrewmate.Agent` | `sc-agent`, the alt PC program. |
-| `src/ScCrewmate.Remote` | `sc-remote`, the main PC program. |
+| `src/ScCrewmate.Core` | Features, the turret gate, the text console, the HUD reader, the steering controller, and the targeting-key and diagnostic logic. |
+| `src/ScCrewmate.Windows` | The keyboard and mouse listener, key sender, vJoy feeder, window capture, ONNX YOLO detector and focused-window reader. |
+| `src/ScCrewmate.Agent` | `sc-agent`, the alt PC program, and the bundled YOLO model in `models/`. |
 | `src/ScCrewmate.Telemetry` | Schema reader and message decoder for the 5.0 telemetry service. Parked until 5.0 is LIVE. |
 | `tests/ScCrewmate.Tests` | xUnit tests for the projects above. |
+| `tools/hud_detector` | Python training, evaluation and dataset tools for the YOLO model, and a C# replay harness. |
 | `docs/plan.md` | Feature sources, architecture and milestones. |

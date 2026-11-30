@@ -16,30 +16,29 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
 {
     private readonly Lock _sync = new();
     private readonly TurretController _controller = new();
-    private bool _track, _autoFire, _attention;
-    private bool _engagedByButton, _paused, _firing, _followingBrackets;
+    private bool _track, _autoFire;
+    private bool _firing, _followingBrackets;
     private double _x, _y;
     private TurretSight _sight;
     private (long At, double X, double Y)? _lostTurn;
     private long? _greenFadedAt;
 
-    public (TargetCue Cue, bool Firing, bool Paused) Status
+    public (TargetCue Cue, bool Firing) Status
     {
-        get { lock (_sync) return (_sight.Cue, _firing, _paused); }
+        get { lock (_sync) return (_sight.Cue, _firing); }
     }
 
-    public void SetModes(bool track, bool autoFire, bool attention)
+    public void SetModes(bool track, bool autoFire)
     {
         lock (_sync)
         {
-            (_track, _autoFire, _attention) = (track, autoFire, attention);
-            if (!attention) _engagedByButton = _paused = false;
-            bool disabled = !track && !autoFire && !attention;
+            (_track, _autoFire) = (track, autoFire);
+            bool disabled = !track && !autoFire;
             if (disabled) _sight = default;
             // Turning a mode off releases its output immediately. Enabling one waits for the next frame.
-            bool keepAxes = !_paused && (_track || _engagedByButton);
+            bool keepAxes = _track;
             if (!keepAxes) ResetTracking();
-            try { Apply(keepAxes ? _x : 0, keepAxes ? _y : 0, _firing && !_paused && (_autoFire || _engagedByButton)); }
+            try { Apply(keepAxes ? _x : 0, keepAxes ? _y : 0, _firing && _autoFire); }
             finally { if (disabled) keyboardControls?.Reset(); }
         }
     }
@@ -52,7 +51,6 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
             catch
             {
                 _sight = default;
-                _engagedByButton = false;
                 ResetTracking();
                 try { Apply(0, 0, false); }
                 finally { keyboardControls?.Reset(); }
@@ -63,7 +61,7 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
 
     private TurretSample UpdateTurret()
     {
-        bool active = _track || _autoFire || _attention;
+        bool active = _track || _autoFire;
         bool wasGreen = _sight.GreenRing;
         bool hadCapture = _sight.CapturedAt.HasValue;
         bool focused = active && gameFocused();
@@ -75,7 +73,7 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         bool predicting = _followingBrackets && _sight.Cue == TargetCue.Predicted;
         bool hasPosition = _sight.HasTarget || predicting;
         bool settlingCycle = !_sight.GreenRing && (keyboardControls?.IsSettlingAfterCycle ?? false);
-        bool steer = !_paused && !settlingCycle && (_track || _engagedByButton);
+        bool steer = !settlingCycle && _track;
         if (wasGreen && !_sight.GreenRing && _sight.CapturedAt.HasValue) _greenFadedAt = _sight.CapturedAt;
 
         double x = 0, y = 0;
@@ -124,11 +122,10 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         }
         if (state == SteeringState.Neutral) ResetTracking();
         bool keepTrigger = _sight.GreenRing || holdThroughMiss;
-        if (!hasPosition && !keepTrigger && state == SteeringState.Neutral) _engagedByButton = false;
-        bool fire = keepTrigger && !_paused && (_autoFire || _engagedByButton);
+        bool fire = keepTrigger && _autoFire;
         Apply(x, y, fire);
         var sample = new TurretSample(_sight, _x, _y == 0 ? 0 : -_y, _firing) { Steering = state };
-        if (focused && !_paused) keyboardControls?.Update(sample);
+        if (focused) keyboardControls?.Update(sample);
         else keyboardControls?.Reset();
         return sample;
     }
@@ -158,27 +155,6 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         _lostTurn = null;
         _greenFadedAt = null;
         _controller.Reset();
-    }
-
-    public AttentionResult Attention()
-    {
-        lock (_sync)
-        {
-            if (!_attention) return AttentionResult.Inactive;
-            if (_engagedByButton || _firing || (_autoFire && !_paused && (_sight.HasTarget || _sight.GreenRing || _lostTurn.HasValue)))
-            {
-                _engagedByButton = false;
-                _paused = true;
-                ResetTracking();
-                Apply(0, 0, false);
-                return AttentionResult.Stopped;
-            }
-            if (!gameFocused()) return AttentionResult.GameNotFocused;
-            if (!_sight.HasTarget && !_sight.GreenRing) return AttentionResult.NoTarget;
-            _paused = false;
-            _engagedByButton = true;
-            return AttentionResult.Engaged;
-        }
     }
 
     private void Apply(double x, double y, bool fire)

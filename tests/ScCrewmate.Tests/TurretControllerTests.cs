@@ -71,7 +71,7 @@ public class TurretControllerTests
         var joystick = new FakeJoystick();
         TurretSight currentSight = default;
         var gunner = new TurretGunner(joystick, () => currentSight, () => true, TrackingMode.Production);
-        gunner.SetModes(track: true, autoFire: true, attention: false);
+        gunner.SetModes(track: true, autoFire: true);
 
         const double dtSec = 1.0 / 30.0;
         int delaySteps = Math.Max(1, (int)Math.Round(delayMs / 1000.0 / dtSec));
@@ -123,7 +123,7 @@ public class TurretControllerTests
         TurretSight frame = default;
         bool focused = true;
         var gunner = new TurretGunner(joystick, () => frame, () => focused, TrackingMode.Production);
-        gunner.SetModes(track: true, autoFire: true, attention: false);
+        gunner.SetModes(track: true, autoFire: true);
 
         long t0 = _start;
         long step = Stopwatch.Frequency / 30;
@@ -170,7 +170,7 @@ public class TurretControllerTests
     {
         TurretSight frame = default;
         var gunner = new TurretGunner(new FakeJoystick(), () => frame, () => true, TrackingMode.Debug);
-        gunner.SetModes(track: true, autoFire: false, attention: false);
+        gunner.SetModes(track: true, autoFire: false);
 
         frame = new TurretSight(TargetCue.Brackets, 0, 0, AimRing.Green)
         {
@@ -273,7 +273,7 @@ public class TurretControllerTests
         var joystick = new FakeJoystick();
         TurretSight currentSight = default;
         var gunner = new TurretGunner(joystick, () => currentSight, () => true, TrackingMode.Production);
-        gunner.SetModes(track: true, autoFire: false, attention: false);
+        gunner.SetModes(track: true, autoFire: false);
 
         double shipX = initialErrorX, shipY = initialErrorY;
         double sightX = 0, sightY = 0;

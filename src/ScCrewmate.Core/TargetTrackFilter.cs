@@ -77,6 +77,11 @@ public sealed class TargetTrackFilter(
 
     private TrackState? _confirmed;
     private readonly List<TrackState> _tentatives = new(4);
+    // The tentatives as they stood before the first update at _updatedAt. A second update of the same
+    // capture (a crop, then a full-screen sweep) starts again from them instead of from the first update's
+    // seeds, which have no elapsed time and so could never confirm.
+    private readonly List<TrackState> _frameTentatives = new(4);
+    private long? _updatedAt;
 
     public bool HasConfirmedTrack => _confirmed is not null;
 
@@ -84,6 +89,8 @@ public sealed class TargetTrackFilter(
     {
         _confirmed = null;
         _tentatives.Clear();
+        _frameTentatives.Clear();
+        _updatedAt = null;
     }
 
     /// <summary>Returns the current motion-predicted locality where the tracked target is expected at <paramref name="now"/>.</summary>
@@ -114,9 +121,22 @@ public sealed class TargetTrackFilter(
     /// <summary>
     /// Evaluates frame candidates against the active track's predicted locality and tentative confirmation state.
     /// Prefers candidates nearest the predicted position and rejects single-frame spurious jumps/flashes.
+    /// A repeated update at the same <paramref name="now"/> re-evaluates that capture from the tentative
+    /// hypotheses it started with, so callers can retry a frame with a wider candidate set.
     /// </summary>
     public TrackDecision Update(ReadOnlySpan<TargetCandidate> candidates, long now)
     {
+        if (_updatedAt == now)
+        {
+            _tentatives.Clear();
+            _tentatives.AddRange(_frameTentatives);
+        }
+        else
+        {
+            _frameTentatives.Clear();
+            _frameTentatives.AddRange(_tentatives);
+            _updatedAt = now;
+        }
         if (_confirmed is { } expired && ElapsedSeconds(expired.LastSeenAt, now) > MaxCoastSec)
             _confirmed = null;
         for (int i = _tentatives.Count - 1; i >= 0; i--)
@@ -152,7 +172,15 @@ public sealed class TargetTrackFilter(
                 }
             }
 
-            // 3. Distant candidates outside locality must clear the higher acquisition bar AND confirm over two frames.
+            // 3. Authoritative rule-confirmed measurements (ImmediateConfirm) supersede a drifted neural locality.
+            if (candidates.Length > 0 && SelectUniqueImmediate(candidates) is { } authoritative)
+            {
+                _confirmed = CreateTrack(authoritative, now, hits: 2);
+                _tentatives.Clear();
+                return new(authoritative, BuildLocality(_confirmed, 0, confirmed: true), IsConfirmed: true, RejectedSpurious: false);
+            }
+
+            // 4. Distant non-immediate candidates outside locality must clear the higher acquisition bar AND confirm over two frames.
             if (candidates.Length > 0)
             {
                 if (TryConfirmTentative(candidates, now) is { } switched)

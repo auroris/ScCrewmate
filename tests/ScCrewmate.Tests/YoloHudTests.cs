@@ -135,6 +135,147 @@ public sealed class YoloHudTests
         Assert.InRange(mock.LastCropCenter.Y, 500, 580);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void BriefSightLossKeepsTheTrackForTheMovingCrop(int missedFrames)
+    {
+        var mock = new StubNeuralDetector();
+        var hud = new TurretHud(TargetMarkerColor.Red, mock, HudDetectionMode.Hybrid);
+        long t0 = 60_000_000, frameStep = Stopwatch.Frequency / 30;
+        var frameWithShip = BuildSyntheticFrame(sightGreen: false, redShipAt: (1060, 540));
+        _ = hud.Read(frameWithShip, Width, Height, t0);
+        Assert.Equal(TargetCue.Brackets, hud.Read(frameWithShip, Width, Height, t0 + frameStep).Cue);
+
+        // A canopy strut or a flash hides the whole sight. Probing the other sight scales must not discard the track.
+        var hidden = new int[Width * Height];
+        for (int n = 0; n < missedFrames; n++)
+            Assert.Equal(AimRing.Unseen, hud.Read(hidden, Width, Height, t0 + (2 + n) * frameStep).Ring);
+
+        // The sight returns with the brackets occluded: the moving crop resumes on the predicted ship at once.
+        int sweepsBefore = mock.SweepCalls;
+        mock.NextCropDetections = [new NeuralHudDetection(1064, 542, TargetCue.Brackets, Confidence: 0.28, SizePx: 54)];
+        var resumed = hud.Read(BuildSyntheticFrame(sightGreen: false, redShipAt: null), Width, Height,
+            t0 + (2 + missedFrames) * frameStep);
+
+        Assert.Equal(TargetCue.Brackets, resumed.Cue);
+        Assert.True(resumed.NeuralDetection);
+        Assert.Equal(sweepsBefore, mock.SweepCalls);
+        Assert.InRange(mock.LastCropCenter.X, 1020, 1100);
+    }
+
+    [Fact]
+    public void CoastingAfterACropMissSweepsTheScreenAboutEveryThirdCapture()
+    {
+        var mock = new StubNeuralDetector();
+        var hud = new TurretHud(selectedColor: null, mock, HudDetectionMode.YoloOnly);
+        var frame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        long t0 = 70_000_000, slow = Stopwatch.Frequency / 30, fast = Stopwatch.Frequency / 60;
+        mock.NextSweepDetections = [new NeuralHudDetection(1420, 340, TargetCue.Brackets, Confidence: 0.72, SizePx: 64)];
+        _ = hud.Read(frame, Width, Height, t0);
+        mock.NextCropDetections = [new NeuralHudDetection(1430, 344, TargetCue.Brackets, Confidence: 0.68, SizePx: 64)];
+        Assert.Equal(TargetCue.Brackets, hud.Read(frame, Width, Height, t0 + slow).Cue);
+
+        // The target vanishes. The confirmed locality coasts for 250 ms; fourteen 60 Hz captures fall inside it.
+        mock.NextCropDetections = [];
+        mock.NextSweepDetections = [];
+        int crops = mock.CropCalls, sweeps = mock.SweepCalls;
+        for (int n = 1; n <= 14; n++)
+            Assert.Equal(TargetCue.None, hud.Read(frame, Width, Height, t0 + slow + n * fast).Cue);
+
+        Assert.Equal(crops + 14, mock.CropCalls);
+        Assert.InRange(mock.SweepCalls - sweeps, 1, 5);
+    }
+
+    [Fact]
+    public void AThrowingDetectorFallsBackToRulesAndRetriesOnceAfterThirtySeconds()
+    {
+        var detector = new ThrowingNeuralDetector();
+        var hud = new TurretHud(TargetMarkerColor.Red, detector, HudDetectionMode.YoloOnly);
+        var failures = new List<Exception>();
+        hud.NeuralDetectorFailed += failures.Add;
+        var frameWithShip = BuildSyntheticFrame(sightGreen: false, redShipAt: (1060, 540));
+        long t0 = 80_000_000, frameStep = Stopwatch.Frequency / 30;
+
+        var first = hud.Read(frameWithShip, Width, Height, t0);
+        Assert.Equal(AimRing.Idle, first.Ring);
+        Assert.True(hud.NeuralDisabled);
+        Assert.Single(failures);
+        int calls = detector.Calls;
+
+        // YoloOnly drops to the rule reader, which confirms the unnamed brackets over two captures.
+        _ = hud.Read(frameWithShip, Width, Height, t0 + frameStep);
+        var rules = hud.Read(frameWithShip, Width, Height, t0 + 2 * frameStep);
+        Assert.Equal(TargetCue.Brackets, rules.Cue);
+        Assert.False(rules.NeuralDetection);
+        Assert.Equal(calls, detector.Calls);
+
+        // After 30 s the reader tries the detector once more. A second failure leaves it on rules for good.
+        var occluded = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        long later = t0 + 31 * Stopwatch.Frequency;
+        Assert.Equal(AimRing.Idle, hud.Read(occluded, Width, Height, later).Ring);
+        Assert.Equal(calls + 1, detector.Calls);
+        Assert.True(hud.NeuralDisabled);
+        Assert.Single(failures);
+        _ = hud.Read(occluded, Width, Height, later + 31 * Stopwatch.Frequency);
+        Assert.Equal(calls + 1, detector.Calls);
+    }
+
+    [Fact]
+    public void NeuralMarkerColorOfALargeBoxComesFromItsCornersNotItsHull()
+    {
+        var frame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        const int cx = 1400, cy = 380;
+        // A red-lit hull fills the middle of a large white-cornered ship box.
+        for (int y = cy - 30; y <= cy + 30; y++) frame.AsSpan(y * Width + cx - 30, 61).Fill(0xE02820);
+        foreach (int sx in new[] { -1, 1 })
+        foreach (int sy in new[] { -1, 1 })
+        for (int arm = 0; arm < 20; arm++)
+        for (int w = 0; w < 2; w++)
+        {
+            frame[(cy + sy * (90 - w)) * Width + cx + sx * (90 - arm)] = 0xEAEAEA;
+            frame[(cy + sy * (90 - arm)) * Width + cx + sx * (90 - w)] = 0xEAEAEA;
+        }
+        var box = new NeuralHudDetection(cx, cy, TargetCue.Brackets, 0.80, 200);
+        using var mock = new StubNeuralDetector { NextSweepDetections = [box], NextCropDetections = [box] };
+        var hud = new TurretHud(selectedColor: null, mock, HudDetectionMode.YoloOnly);
+        _ = hud.Read(frame, Width, Height, Stopwatch.Frequency);
+        var sight = hud.Read(frame, Width, Height, Stopwatch.Frequency + Stopwatch.Frequency / 10);
+
+        Assert.Equal(TargetCue.Brackets, sight.Cue);
+        Assert.Equal(TargetMarkerColor.White, sight.MarkerColor);
+    }
+
+    [Fact]
+    public void DecoderKeepsBearingArrowsOfEveryEnlargedSight()
+    {
+        var decoded = YoloCropHelper.DecodedArrowRadius;
+        foreach (double scale in YoloCropHelper.SupportedSightScales)
+        {
+            var (min, max) = YoloCropHelper.ArrowOrbitRadius(scale);
+            Assert.True(min >= decoded.Min && max <= decoded.Max, $"scale {scale}: {min}-{max} outside {decoded}");
+        }
+
+        // A 1.85x arrow 280 px out and a 2.1x arrow 320 px out survive decoding; a mark 440 px out does not.
+        const int anchors = 3;
+        var output = new float[6 * anchors];
+        void Set(int a, float cx, float cy, float arrowScore)
+        {
+            output[a] = cx;
+            output[anchors + a] = cy;
+            output[2 * anchors + a] = output[3 * anchors + a] = 36;
+            output[4 * anchors + a] = arrowScore;
+        }
+        var origin = new (int Left, int Top)[] { (0, 0) };
+        Set(0, 960 + 280, 540, 0.6f);
+        Set(1, 960, 540 - 320, 0.5f);
+        Set(2, 960 + 440, 540, 0.7f);
+        var dets = YoloCropHelper.DecodeBatchOutput(output, 1, 6, anchors, origin, Width, Height);
+        Assert.Equal(2, dets.Count);
+        Assert.All(dets, d => Assert.Equal(TargetCue.DirectionArrow, d.Cue));
+        Assert.DoesNotContain(dets, d => d.X > 1300);
+    }
+
     [Fact]
     public void YoloOnlyModeRequiresTwoFramesOnColdStartThenFollowsWithMovingCrop()
     {
@@ -329,6 +470,44 @@ public sealed class YoloHudTests
         Assert.True(sight.NeuralDetection);
     }
 
+    [Fact]
+    public void RejectsNeuralBracketsInHudSidePanelsDuringColdStart()
+    {
+        var frame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        var leftAmmo = new NeuralHudDetection(195, 360, TargetCue.Brackets, 0.85, 44);
+        var rightHologram = new NeuralHudDetection(1735, 530, TargetCue.Brackets, 0.88, 64);
+        PaintMarker(frame, leftAmmo, TargetMarkerColor.Red);
+        PaintMarker(frame, rightHologram, TargetMarkerColor.Red);
+
+        Assert.Equal(TargetCue.None, ReadRepeatedNeuralFrame(frame, TargetMarkerColor.Red, leftAmmo).Cue);
+        Assert.Equal(TargetCue.None, ReadRepeatedNeuralFrame(frame, TargetMarkerColor.Red, rightHologram).Cue);
+    }
+
+    [Fact]
+    public void RejectsDistantNeuralBracketsWhileGreenRingIsActive()
+    {
+        var frame = BuildSyntheticFrame(sightGreen: true, redShipAt: null);
+        var distant = new NeuralHudDetection(1480, 420, TargetCue.Brackets, 0.90, 56);
+        PaintMarker(frame, distant, TargetMarkerColor.Red);
+
+        var sight = ReadRepeatedNeuralFrame(frame, TargetMarkerColor.Red, distant);
+        Assert.Equal(AimRing.Green, sight.Ring);
+        Assert.Equal(TargetCue.None, sight.Cue);
+    }
+
+    [Fact]
+    public void RejectsNeuralBracketsOverWarmOrangeExplosionWithoutPureRed()
+    {
+        var frame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        var explosion = new NeuralHudDetection(1040, 520, TargetCue.Brackets, 0.82, 64);
+        // Warm orange fireball (R=220, G=140, B=45): matches broad red threshold but has zero pure HUD red.
+        int orange = unchecked((int)0xFF_DC_8C_2D);
+        for (int y = (int)explosion.Y - 24; y <= (int)explosion.Y + 24; y++)
+            frame.AsSpan(y * Width + (int)explosion.X - 24, 49).Fill(orange);
+
+        Assert.Equal(TargetCue.None, ReadRepeatedNeuralFrame(frame, TargetMarkerColor.Red, explosion).Cue);
+    }
+
     private static TurretSight ReadRepeatedNeuralFrame(int[] frame, TargetMarkerColor pinned, params NeuralHudDetection[] detections)
     {
         using var mock = new StubNeuralDetector { NextSweepDetections = detections, NextCropDetections = detections };
@@ -391,6 +570,26 @@ public sealed class YoloHudTests
             pixels[(y + step * inY + step * ty) * Width + (x + step * inX + step * tx)] = color;
             pixels[(y + step * inY - step * ty) * Width + (x + step * inX - step * tx)] = color;
         }
+    }
+
+    private sealed class ThrowingNeuralDetector : INeuralHudDetector
+    {
+        public string ProviderName => "Throwing";
+        public int Calls { get; private set; }
+
+        public IReadOnlyList<NeuralHudDetection> DetectCrop(ReadOnlySpan<int> frame, int width, int height, double centerX, double centerY)
+        {
+            Calls++;
+            throw new InvalidOperationException("device removed");
+        }
+
+        public IReadOnlyList<NeuralHudDetection> DetectFullScreen(ReadOnlySpan<int> frame, int width, int height)
+        {
+            Calls++;
+            throw new InvalidOperationException("device removed");
+        }
+
+        public void Dispose() { }
     }
 
     private sealed class StubNeuralDetector : INeuralHudDetector

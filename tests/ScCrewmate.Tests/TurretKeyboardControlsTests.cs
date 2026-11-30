@@ -113,19 +113,19 @@ public sealed class TurretKeyboardControlsTests
         var gunner = new TurretGunner(new FakeJoystick(), () => EmptyHud with
             { CapturedAt = _clock.Milliseconds, SelectedContactVisible = _clock.Milliseconds < 4_000 },
             () => focused, keyboardControls: _keys);
-        gunner.SetModes(true, true, false);
+        gunner.SetModes(true, true);
         for (int ms = 0; ms <= 60_000; ms += 100)
         {
             _clock.Milliseconds = ms;
             gunner.Update();
         }
         Assert.Equal(["down 2E", "down 06"], _keyboard.Events.TakeLast(2));
-        if (disable) gunner.SetModes(false, false, false);
+        if (disable) gunner.SetModes(false, false);
         else { focused = false; gunner.Update(); }
         Assert.Equal(["up 2E", "up 06"], _keyboard.Events.TakeLast(2));
         int count = _keyboard.Events.Count;
         focused = true;
-        gunner.SetModes(true, true, false);
+        gunner.SetModes(true, true);
         _clock.Milliseconds = 180_000;
         gunner.Update();
         Assert.Equal(count, _keyboard.Events.Count);

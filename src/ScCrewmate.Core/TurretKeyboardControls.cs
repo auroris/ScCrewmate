@@ -4,6 +4,8 @@ namespace ScCrewmate.Core;
 public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> readManualActivity,
     Func<bool> gameAcceptsKeys, TimeProvider? clock = null)
 {
+    /// <summary>How long a tapped key stays down.</summary>
+    public static readonly TimeSpan TapLength = TimeSpan.FromMilliseconds(60);
     private static readonly TimeSpan RecenterInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan RecenterHold = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ContactLossDelay = TimeSpan.FromSeconds(1);
@@ -69,7 +71,7 @@ public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> 
 
     private void UpdateTarget(TurretSample sample, TimeSpan now, bool manualActivity)
     {
-        if (_targetDown is { } tapped && now - tapped >= KeyMirrorReceiver.TapLength)
+        if (_targetDown is { } tapped && now - tapped >= TapLength)
             Release(ScanCodes.D5, ref _targetDown);
 
         var sight = sample.Sight;

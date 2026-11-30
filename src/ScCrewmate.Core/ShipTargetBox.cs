@@ -1,3 +1,7 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+
 namespace ScCrewmate.Core;
 
 /// <summary>Finds the rotating four-corner ship box and nameplate in the same HUD color.</summary>
@@ -5,7 +9,13 @@ internal sealed partial class ShipTargetBox
 {
     // Join broken strokes in a corner or a line of text without joining the four corners.
     private const int Cell = 4;
+    /// <summary>The longest box diagonal the rectangle matcher accepts.</summary>
+    public const int MaxDiagonal = 850;
     private int[] _counts = [], _queue = [];
+    // Per-cell red and white pixel counts for the current capture, filled by one pass for both colors.
+    private int[] _redCells = [], _whiteCells = [];
+    private bool _frameCached, _cellsValid;
+    private int _cellsWidth, _cellsHeight;
     private readonly List<Mark> _corners = [];
     private readonly List<Mark> _glyphs = [];
     private readonly List<Mark> _candidates = [];
@@ -22,54 +32,56 @@ internal sealed partial class ShipTargetBox
     }
     private readonly record struct Diagonal(int First, int Second, int X, int Y, int Dx, int Dy, double Length, bool Faint);
 
-    private bool CollectComponents(ReadOnlySpan<int> pixels, int width, int height, TargetMarkerColor color)
+    /// <summary>
+    /// Starts a new capture. Until the next call, every search of a capture of the same size reuses one
+    /// counting pass over its pixels for both colors. Callers that never call this recount on every search.
+    /// </summary>
+    public void BeginFrame()
+    {
+        _frameCached = true;
+        _cellsValid = false;
+    }
+
+    private bool CollectComponents(ReadOnlySpan<int> pixels, int width, int height, TargetMarkerColor color,
+        (int Left, int Top, int Right, int Bottom)? region = null)
     {
         Nameplate = null;
         int stride = (width + Cell - 1) / Cell + 2;
-        int length = stride * ((height + Cell - 1) / Cell + 2);
+        int cellRows = (height + Cell - 1) / Cell + 2;
+        int length = stride * cellRows;
         if (_counts.Length != length)
         {
             _counts = new int[length];
             _queue = new int[length];
+            _redCells = new int[length];
+            _whiteCells = new int[length];
+            _cellsValid = false;
         }
         _labels.Clear();
         _corners.Clear();
-        if (color == TargetMarkerColor.Red)
+        if (!_cellsValid || _cellsWidth != width || _cellsHeight != height)
         {
-            for (int y = 0; y < height; y++)
+            CountCells(pixels, width, height, stride, _redCells, _whiteCells);
+            (_cellsValid, _cellsWidth, _cellsHeight) = (_frameCached, width, height);
+        }
+        (color == TargetMarkerColor.Red ? _redCells : _whiteCells).AsSpan().CopyTo(_counts);
+        if (region is { } area)
+        {
+            // Start components only in the requested window. A component that crosses its edge is still read whole.
+            int x0 = Math.Clamp(area.Left / Cell + 1, 1, stride - 2), x1 = Math.Clamp(area.Right / Cell + 1, 1, stride - 2);
+            int y0 = Math.Clamp(area.Top / Cell + 1, 1, cellRows - 2), y1 = Math.Clamp(area.Bottom / Cell + 1, 1, cellRows - 2);
+            for (int cy = y0; cy <= y1; cy++)
+            for (int cx = x0; cx <= x1; cx++)
             {
-                int row = ((y >> 2) + 1) * stride + 1;
-                var scan = pixels.Slice(y * width, width);
-                for (int x = 0; x < width; x++)
-                {
-                    int p = scan[x];
-                    int r = (p >> 16) & 255;
-                    if (r <= 58) continue;
-                    int g = (p >> 8) & 255, b = p & 255;
-                    if (r > g + 30 && r > b + 25) _counts[row + (x >> 2)]++;
-                }
+                int i = cy * stride + cx;
+                if (_counts[i] > 0) CollectMark(i, stride);
             }
         }
         else
         {
-            for (int y = 0; y < height; y++)
-            {
-                int row = ((y >> 2) + 1) * stride + 1;
-                var scan = pixels.Slice(y * width, width);
-                for (int x = 0; x < width; x++)
-                {
-                    int p = scan[x];
-                    int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
-                    // White corner strokes and the smaller range text fade gray where they cross the cyan sight.
-                    int min = r < g ? (r < b ? r : b) : (g < b ? g : b);
-                    if (min < 110) continue;
-                    int max = r > g ? (r > b ? r : b) : (g > b ? g : b);
-                    if (max - min <= 40) _counts[row + (x >> 2)]++;
-                }
-            }
+            for (int i = stride; i < length - stride; i++)
+                if (_counts[i] > 0) CollectMark(i, stride);
         }
-        for (int i = stride; i < length - stride; i++)
-            if (_counts[i] > 0) CollectMark(i, stride);
         if (_corners.Count > 256 || _labels.Count > 192)
         {
             _labels.Clear();
@@ -79,10 +91,79 @@ internal sealed partial class ShipTargetBox
         return true;
     }
 
-    public Box? Find(ReadOnlySpan<int> pixels, int width, int height, TargetMarkerColor color,
-        (int X, int Y, double Radius)? preferredLocality = null)
+    /// <summary>
+    /// Counts red and white marker pixels in each 4x4 cell in one pass. Red is a HUD red stroke
+    /// (R above 58 and well above G and B); white includes the gray where white strokes and the
+    /// smaller range text fade across the cyan sight (all channels at least 110, within 40 of each other).
+    /// </summary>
+    private static void CountCells(ReadOnlySpan<int> pixels, int width, int height, int stride, Span<int> red, Span<int> white)
     {
-        if (!CollectComponents(pixels, width, height, color)) return null;
+        red.Clear();
+        white.Clear();
+        int chunks = Vector128.IsHardwareAccelerated ? width / Cell : 0;
+        ref int origin = ref MemoryMarshal.GetReference(pixels);
+        var channel = Vector128.Create(255);
+        var redFloor = Vector128.Create(58);
+        var redOverGreen = Vector128.Create(30);
+        var redOverBlue = Vector128.Create(25);
+        var whiteFloor = Vector128.Create(109);
+        var whiteSpread = Vector128.Create(40);
+        for (int cellY = 0; cellY * Cell < height; cellY++)
+        {
+            int y0 = cellY * Cell, rows = Math.Min(Cell, height - y0);
+            int row = (cellY + 1) * stride + 1;
+            for (int cx = 0; cx < chunks; cx++)
+            {
+                // One 4-pixel vector is one cell row. Sum the cell's rows lane-wise, then across lanes once.
+                Vector128<int> redSum = Vector128<int>.Zero, whiteSum = Vector128<int>.Zero;
+                for (int dy = 0; dy < rows; dy++)
+                {
+                    var p = Vector128.LoadUnsafe(ref origin, (nuint)((y0 + dy) * width + cx * Cell));
+                    var r = Vector128.ShiftRightLogical(p, 16) & channel;
+                    var g = Vector128.ShiftRightLogical(p, 8) & channel;
+                    var b = p & channel;
+                    // Reject warm orange/brown sunlit cockpit struts and planet surfaces where G >> B.
+                    var greenOverBlue = g - b;
+                    redSum += Vector128.GreaterThan(r, redFloor) & Vector128.GreaterThan(r, g + redOverGreen) &
+                        Vector128.GreaterThan(r, b + redOverBlue) &
+                        (Vector128.LessThanOrEqual(g, b) | Vector128.GreaterThanOrEqual(r - g, greenOverBlue + greenOverBlue));
+                    var min = Vector128.Min(Vector128.Min(r, g), b);
+                    var max = Vector128.Max(Vector128.Max(r, g), b);
+                    whiteSum += Vector128.GreaterThan(min, whiteFloor) & Vector128.LessThanOrEqual(max - min, whiteSpread);
+                }
+                // Each matching lane holds -1.
+                red[row + cx] = -Vector128.Sum(redSum);
+                white[row + cx] = -Vector128.Sum(whiteSum);
+            }
+            for (int dy = 0; dy < rows; dy++)
+            {
+                var scan = pixels.Slice((y0 + dy) * width, width);
+                for (int x = chunks * Cell; x < width; x++)
+                {
+                    int p = scan[x];
+                    int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+                    if (IsRedCell(r, g, b)) red[row + (x >> 2)]++;
+                    if (IsWhiteCell(r, g, b)) white[row + (x >> 2)]++;
+                }
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsRedCell(int r, int g, int b) =>
+        r > 58 && r > g + 30 && r > b + 25 && (g <= b || r - g >= (g - b) * 2);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsWhiteCell(int r, int g, int b)
+    {
+        int min = Math.Min(r, Math.Min(g, b)), max = Math.Max(r, Math.Max(g, b));
+        return min >= 110 && max - min <= 40;
+    }
+
+    public Box? Find(ReadOnlySpan<int> pixels, int width, int height, TargetMarkerColor color,
+        (int X, int Y, double Radius)? preferredLocality = null, (int Left, int Top, int Right, int Bottom)? region = null)
+    {
+        if (!CollectComponents(pixels, width, height, color, region)) return null;
         JoinLabelWords();
         if (_labels.Count > 64) return null;
 
@@ -105,9 +186,10 @@ internal sealed partial class ShipTargetBox
             if (color == TargetMarkerColor.Red && !HasLetterStrokes(pixels, width, height, label) &&
                 !HasLetterStrokes(pixels, width, height, range)) continue;
             if (!TryMatchRectangle(_corners,
-                mark => Math.Abs(mark.X - label.X) <= 512 && Math.Abs(mark.Y - label.Y) <= 768 &&
+                mark => Math.Abs(mark.X - label.X) <= 560 && Math.Abs(mark.Y - label.Y) <= 768 &&
                     !label.Contains(mark) && !range.Contains(mark),
-                d => Math.Abs(d.X - label.X) <= 15 && Math.Abs(d.Y - label.Y) >= d.Length * 0.3 &&
+                d => Math.Abs(d.X - label.X) <= Math.Clamp((int)(d.Length * 0.04), 15, 24) &&
+                    Math.Abs(d.Y - label.Y) >= d.Length * 0.3 &&
                     Math.Abs(d.Y - label.Y) <= d.Length * 3 + 48, out var candidate)) return null;
             if (candidate is not { } box) continue;
 
@@ -171,9 +253,30 @@ internal sealed partial class ShipTargetBox
         return _glyphs.Count >= 4 && TryMatchRectangle(_glyphs, static _ => true, static _ => true, out var box) ? box : null;
     }
 
-    private static bool InInstrumentPanel(int x, int y, int width, int height) =>
-        width * 3 > height * 4 && (x < width / 5 || x > width - width / 5) &&
-        (y < height * 2 / 5 || y > height * 3 / 5);
+    internal static bool InInstrumentPanel(int x, int y, int width, int height) =>
+        width * 3 > height * 4 &&
+        ((x < width / 5 && (y < height * 2 / 5 || y > height * 3 / 5)) ||
+         (x > width - width * 19 / 100 && y >= height * 16 / 100 && y <= height * 88 / 100));
+
+    /// <summary>Returns true when a point lands directly on a two-line ship nameplate + range label.</summary>
+    internal bool IsOnNameplate(double x, double y)
+    {
+        for (int i = 0; i < _labels.Count; i++)
+        {
+            var label = _labels[i];
+            if (x < label.Left - 10 || x > label.Right + 10) continue;
+            if (y < label.Y - 14 || y > label.Y + 34) continue;
+            for (int j = 0; j < _labels.Count; j++)
+            {
+                if (j == i) continue;
+                var range = _labels[j];
+                if (Math.Abs(range.X - label.X) <= 36 && range.Y - label.Y is >= 12 and <= 25 &&
+                    y <= range.Y + 10)
+                    return true;
+            }
+        }
+        return false;
+    }
 
     private static bool HasCornerStrokes(ReadOnlySpan<int> pixels, int width, int height, Mark mark, TargetMarkerColor color, bool tracked)
     {
@@ -240,14 +343,16 @@ internal sealed partial class ShipTargetBox
             if (a.Faint && b.Faint) continue;
             int dx = b.X - a.X, dy = b.Y - a.Y;
             double length = Math.Sqrt(dx * dx + dy * dy);
-            if (length < 28 || length > 512) continue;
+            if (length < 28 || length > MaxDiagonal) continue;
             var d = new Diagonal(i, j, (a.X + b.X) / 2, (a.Y + b.Y) / 2, dx, dy, length, a.Faint || b.Faint);
             if (!fits(d)) continue;
+            // Large capital-ship boxes (350-850 px) exhibit 8-15 px 3D perspective foreshortening between diagonal midpoints.
+            int centerTol = Math.Clamp((int)(length * 0.035), 5, 18);
             foreach (var other in _diagonals)
             {
                 // Four separate corners, up to one faint, must form equal diagonals around one midpoint.
                 if (i == other.First || i == other.Second || j == other.First || j == other.Second ||
-                    (d.Faint && other.Faint) || Math.Abs(d.X - other.X) > 5 || Math.Abs(d.Y - other.Y) > 5 ||
+                    (d.Faint && other.Faint) || Math.Abs(d.X - other.X) > centerTol || Math.Abs(d.Y - other.Y) > centerTol ||
                     Math.Abs(length - other.Length) > length * 0.25 ||
                     Math.Abs(dx * other.Dx + dy * other.Dy) > length * other.Length * 0.92) continue;
                 var box = new Box((d.X + other.X) / 2, (d.Y + other.Y) / 2, (length + other.Length) / 2);

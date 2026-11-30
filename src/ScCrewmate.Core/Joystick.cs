@@ -42,26 +42,13 @@ public sealed record GameControl(string Id, string Name, JoystickAxis? Axis = nu
 public static class ControlMap
 {
     public static readonly GameControl Fire = new("fire", "Weapon Preset - Fire", Button: 1);
-    public static readonly GameControl TargetUnderCursor = new("target-under-cursor", "Target under cursor", Button: 2);
-    public static readonly GameControl Untarget = new("untarget", "Untarget", Button: 3);
-    public static readonly GameControl TargetNearest = new("target-nearest", "Target nearest", Button: 4);
-    public static readonly GameControl RecenterTurret = new("recenter", "Recenter turret (hold)", Button: 5);
     public static readonly GameControl TurretYaw = new("turret-yaw", "Turret yaw (left / right)", Axis: JoystickAxis.X);
     public static readonly GameControl TurretPitch = new("turret-pitch", "Turret pitch (up / down)", Axis: JoystickAxis.Y);
 
-    public static IReadOnlyList<GameControl> All { get; } =
-        [Fire, TargetUnderCursor, Untarget, TargetNearest, RecenterTurret, TurretYaw, TurretPitch];
+    public static IReadOnlyList<GameControl> All { get; } = [Fire, TurretYaw, TurretPitch];
 
     /// <summary>The highest button number in the layout.</summary>
     public static int ButtonCount => All.Max(control => control.Button ?? 0);
-
-    public static GameControl For(RemoteCommand action) => action switch
-    {
-        RemoteCommand.TargetNearest => TargetNearest,
-        RemoteCommand.TargetUnderCursor => TargetUnderCursor,
-        RemoteCommand.Untarget => Untarget,
-        _ => throw new ArgumentOutOfRangeException(nameof(action)),
-    };
 }
 
 /// <summary>Converts axis positions to the raw range a joystick driver reports.</summary>

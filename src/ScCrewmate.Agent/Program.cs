@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using ScCrewmate.Agent;
 using ScCrewmate.Core;
 using ScCrewmate.Windows;
@@ -124,8 +125,9 @@ using var capture = new TurretCapture(gameWindow, targetColor, neuralDetector, d
 using var hook = new KeyboardHook(monitorControlActivity: true);
 // Moonlight can deliver the operator's keystrokes as injected input on the alt PC.
 var chat = new ChatTracker(foreground, gameWindow, acceptInjectedKeys: true);
+var keyboard = new SendInputKeyboard();
 // Synthetic keyboard taps (5/C) only fire when Star Citizen has focus and chat is closed.
-var turretKeys = new TurretKeyboardControls(new SendInputKeyboard(), hook.ReadControlActivity,
+var turretKeys = new TurretKeyboardControls(keyboard, hook.ReadControlActivity,
     () => GameFocused() && !chat.IsOpenInForeground);
 // vJoy turret steering/firing continues while Star Citizen is open and not minimized (even when tasked out).
 var gunner = new TurretGunner(joystick, capture.Read, GameWindowVisible, trackingMode, turretKeys);
@@ -149,13 +151,36 @@ local.Features.ActiveChanged += (feature, active) =>
         screenshots.StopBurst();
 };
 local.Features.SetStatus(local.DumpClip, "ready (Right Arrow)");
+var errorLogPath = Path.ChangeExtension(logPath, null) + "-errors.log";
+capture.NeuralDetectorFailed += error => TryLogError("YOLO detector failed; HUD reader switched to rules", error);
 using var shutdown = new CancellationTokenSource();
-ConsoleCancelEventHandler stopOnInterrupt = (_, _) => local.Stop();
+using var quitConsole = new CancellationTokenSource();
+using var pollingStopped = new ManualResetEventSlim();
+
+// Ctrl+C and Ctrl+Break: release everything now, then quit through the normal path so logs flush.
+ConsoleCancelEventHandler stopOnInterrupt = (_, e) =>
+{
+    e.Cancel = true;
+    StopOutputs();
+    quitConsole.Cancel();
+};
 Console.CancelKeyPress += stopOnInterrupt;
+// Closing the console window (SIGHUP) or a Windows shutdown (SIGTERM) ends the process soon after
+// the handler returns, so release outputs first and give the polling loop a moment to close its log.
+using var onClose = PosixSignalRegistration.Create(PosixSignal.SIGHUP, OnTerminate);
+using var onTerminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnTerminate);
+// A crash on any thread must not leave the stick deflected, the trigger held or a key down.
+AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+{
+    ReleaseOutputsNow();
+    TryLogError("Unhandled exception; outputs released", e.ExceptionObject as Exception);
+    try { local.Stop(); } catch (Exception) { }
+};
+
 var polling = Task.Run(() => ReadTurretAsync(gunner, screenshots, shutdown.Token));
 try
 {
-    new FeatureConsole(title, local.Features, Console.Out, local.Seat).RunOnSystemConsole();
+    new FeatureConsole(title, local.Features, Console.Out, local.Seat).RunOnSystemConsole(quitConsole.Token);
 }
 finally
 {
@@ -163,9 +188,50 @@ finally
     Console.CancelKeyPress -= stopOnInterrupt;
     shutdown.Cancel();
     try { local.Stop(); }
-    finally { await polling; }
+    finally
+    {
+        try { await polling; }
+        finally { pollingStopped.Set(); }
+    }
 }
 return 0;
+
+void OnTerminate(PosixSignalContext context)
+{
+    context.Cancel = true;
+    StopOutputs();
+    quitConsole.Cancel();
+    shutdown.Cancel();
+    try { pollingStopped.Wait(TimeSpan.FromSeconds(2)); } catch (ObjectDisposedException) { }
+}
+
+// Switches every feature off through the normal paths, then releases the device and keys directly
+// in case the polling loop is stuck holding the gunner.
+void StopOutputs()
+{
+    try { local.Stop(); } catch (Exception error) { TryLogError("Stopping features failed", error); }
+    ReleaseOutputsNow();
+}
+
+// Needs no lock the polling loop holds: vJoy serialises its own calls, and an extra key-up is harmless.
+void ReleaseOutputsNow()
+{
+    try { joystick.Reset(); } catch (Exception) { }
+    foreach (var scanCode in new[] { ScanCodes.C, ScanCodes.D5 })
+    {
+        try { keyboard.KeyUp(scanCode); } catch (Exception) { }
+    }
+}
+
+void TryLogError(string context, Exception? error)
+{
+    try
+    {
+        Directory.CreateDirectory(logFolder);
+        File.AppendAllText(errorLogPath, $"{DateTime.UtcNow:O} {context}{Environment.NewLine}{error}{Environment.NewLine}{Environment.NewLine}");
+    }
+    catch (Exception) { }
+}
 
 static string RunLogFolder()
 {
@@ -186,6 +252,8 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
     StreamWriter? logFile = null;
     TurretSolutionLog? log = null;
     bool gunnerWasActive = false;
+    string? lastError = null;
+    int repeats = 0;
     try
     {
         try
@@ -212,10 +280,11 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
                 if (!gunnerActive && sample.Sight.CapturedAt is null && screenshots.IsBurstActive && GameWindowVisible())
                     sample = new TurretSample(capture.Read(), 0, 0, false);
             }
-            catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+            catch (Exception error) when (error is not OperationCanceledException)
             {
-                local.Features.SetStatus(local.Track, error.Message);
-                local.Features.SetStatus(local.Fire, error.Message);
+                // The gunner has already centered the stick, released the trigger and the 5/C keys.
+                // Report the failure and try again on the next tick instead of ending the loop.
+                ReportLoopError(error);
                 continue;
             }
             // The controller skips Read when the modes are off or the game window is minimized/closed.
@@ -239,61 +308,93 @@ async Task ReadTurretAsync(TurretGunner controller, TrackingLossScreenshots scre
                 Console.Error.WriteLine($"Cannot write turret log {logPath}: {error.Message}");
                 log = null;
             }
-            screenshots.PollBurstExpiration();
-            if (screenshots.IsBurstActive)
+            try
             {
-                int secsLeft = Math.Max(1, (int)Math.Ceiling(screenshots.BurstRemaining.TotalSeconds));
-                local.Features.SetStatus(local.DumpClip, $"RECORDING clip-{screenshots.ActiveBurstClip:D2} ({secsLeft}s left)");
+                UpdateStatus(sample);
             }
-            else
+            catch (Exception error) when (error is not OperationCanceledException)
             {
-                if (local.DumpClip.Enabled)
-                    local.Features.SetEnabled(local.DumpClip, false);
-                var dumpStatus = screenshots.IsBurstSaving
-                    ? $"SAVING clip-{screenshots.SavingBurstClip:D2} to disk..."
-                    : screenshots.CompletedBurstClips > 0
-                        ? $"saved {screenshots.CompletedBurstClips} clip(s) (last: {screenshots.LastBurstClipName})"
-                        : "ready (Right Arrow)";
-                local.Features.SetStatus(local.DumpClip, dumpStatus);
+                ReportLoopError(error);
             }
-            var (cue, firing, paused) = controller.Status;
-            var neuralTag = sample.Sight.NeuralDetection ? " [YOLO]" : "";
-            var limitTag = sample.Sight.SightLimitReached ? " [LIMIT]" : "";
-            var tracking = cue switch
-            {
-                TargetCue.DirectionArrow => $"following arrow{neuralTag}{limitTag}",
-                TargetCue.Brackets => $"tracking brackets{neuralTag}{limitTag}",
-                TargetCue.LockReticle => $"tracking green lock{limitTag}",
-                TargetCue.Predicted => $"following nameplate prediction{limitTag}",
-                _ => sample.Steering switch
-                {
-                    SteeringState.HoldingTurn => $"holding last turn{limitTag}",
-                    SteeringState.Decaying => $"easing to neutral{limitTag}",
-                    _ => sample.Sight.SightLimitReached ? "at traverse limit" : "waiting for selected target",
-                },
-            };
-            local.Features.SetStatus(local.Track, local.Features.IsActive(local.Track) ? (paused ? "paused" : tracking) : null);
-            local.Features.SetStatus(local.Fire, local.Features.IsActive(local.Fire)
-                ? (paused ? "paused" : firing ? "FIRING" : "holding fire") : null);
-            var cycleStatus = turretKeys.RecentCycleReason switch
-            {
-                UnreachableReason.TraverseLimit => "cycling target (traverse limit)",
-                UnreachableReason.StuckSlew => "cycling target (stuck slew)",
-                _ when sample.Sight.SightLimitReached => "traverse limit detected",
-                _ when turretKeys.UnreachableCycleCount > 0 => $"watching ({turretKeys.UnreachableCycleCount} cycled)",
-                _ => "watching",
-            };
-            local.Features.SetStatus(local.CycleUnreachable, local.Features.IsActive(local.CycleUnreachable)
-                ? (paused ? "paused" : cycleStatus) : null);
-            local.Features.SetStatus(local.Walk, local.Walk.Enabled
-                ? (GameFocused() ? "walking" : "walking (background)") : null);
         }
     }
     catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
     finally
     {
-        try { controller.SetModes(false, false, false); }
+        try { controller.SetModes(false, false); }
         finally { logFile?.Dispose(); }
+    }
+
+    void ReportLoopError(Exception error)
+    {
+        string key = $"{error.GetType().FullName}: {error.Message}";
+        if (key == lastError)
+        {
+            repeats++;
+        }
+        else
+        {
+            if (repeats > 0) TryLogError($"Previous error repeated {repeats} more time(s)", null);
+            TryLogError("Turret loop error", error);
+            lastError = key;
+            repeats = 0;
+        }
+        string status = $"error: {error.Message}{(repeats > 0 ? $" (x{repeats + 1})" : "")} - see {Path.GetFileName(errorLogPath)}";
+        local.Features.SetStatus(local.Track, local.Features.IsActive(local.Track) ? status : null);
+        local.Features.SetStatus(local.Fire, local.Features.IsActive(local.Fire) ? status : null);
+    }
+
+    void UpdateStatus(TurretSample sample)
+    {
+        screenshots.PollBurstExpiration();
+        if (screenshots.IsBurstActive)
+        {
+            int secsLeft = Math.Max(1, (int)Math.Ceiling(screenshots.BurstRemaining.TotalSeconds));
+            local.Features.SetStatus(local.DumpClip, $"RECORDING clip-{screenshots.ActiveBurstClip:D2} ({secsLeft}s left)");
+        }
+        else
+        {
+            if (local.DumpClip.Enabled)
+                local.Features.SetEnabled(local.DumpClip, false);
+            var dumpStatus = screenshots.IsBurstSaving
+                ? $"SAVING clip-{screenshots.SavingBurstClip:D2} to disk..."
+                : screenshots.CompletedBurstClips > 0
+                    ? $"saved {screenshots.CompletedBurstClips} clip(s) (last: {screenshots.LastBurstClipName})"
+                    : "ready (Right Arrow)";
+            local.Features.SetStatus(local.DumpClip, dumpStatus);
+        }
+        var (cue, firing) = controller.Status;
+        var neuralTag = sample.Sight.NeuralDetection ? " [YOLO]" : "";
+        var limitTag = sample.Sight.SightLimitReached ? " [LIMIT]" : "";
+        var tracking = cue switch
+        {
+            TargetCue.DirectionArrow => $"following arrow{neuralTag}{limitTag}",
+            TargetCue.Brackets => $"tracking brackets{neuralTag}{limitTag}",
+            TargetCue.LockReticle => $"tracking green lock{limitTag}",
+            TargetCue.Predicted => $"following nameplate prediction{limitTag}",
+            _ => sample.Steering switch
+            {
+                SteeringState.HoldingTurn => $"holding last turn{limitTag}",
+                SteeringState.Decaying => $"easing to neutral{limitTag}",
+                _ => sample.Sight.SightLimitReached ? "at traverse limit" : "waiting for selected target",
+            },
+        };
+        if (capture.NeuralDisabled) tracking += " [rules only: YOLO failed, see errors log]";
+        local.Features.SetStatus(local.Track, local.Features.IsActive(local.Track) ? tracking : null);
+        local.Features.SetStatus(local.Fire, local.Features.IsActive(local.Fire)
+            ? (firing ? "FIRING" : "holding fire") : null);
+        var cycleStatus = turretKeys.RecentCycleReason switch
+        {
+            UnreachableReason.TraverseLimit => "cycling target (traverse limit)",
+            UnreachableReason.StuckSlew => "cycling target (stuck slew)",
+            _ when sample.Sight.SightLimitReached => "traverse limit detected",
+            _ when turretKeys.UnreachableCycleCount > 0 => $"watching ({turretKeys.UnreachableCycleCount} cycled)",
+            _ => "watching",
+        };
+        local.Features.SetStatus(local.CycleUnreachable, local.Features.IsActive(local.CycleUnreachable)
+            ? cycleStatus : null);
+        local.Features.SetStatus(local.Walk, local.Walk.Enabled
+            ? (GameFocused() ? "walking" : "walking (background)") : null);
     }
 }
 

@@ -79,9 +79,10 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
 
     /// <summary>
     /// Runs the console on the process's standard streams until the user quits. Piped input
-    /// is read one character per key, and the end of the input quits.
+    /// is read one character per key, and the end of the input quits. Cancelling
+    /// <paramref name="stop"/> quits an interactive console within one poll.
     /// </summary>
-    public void RunOnSystemConsole()
+    public void RunOnSystemConsole(CancellationToken stop = default)
     {
         if (Console.IsInputRedirected)
         {
@@ -99,7 +100,7 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
         features.StatusChanged += () => Interlocked.Exchange(ref redraw, 1);
         features.ActiveChanged += (_, _) => Interlocked.Exchange(ref redraw, 1);
 
-        while (true)
+        while (!stop.IsCancellationRequested)
         {
             if (Interlocked.Exchange(ref redraw, 0) == 1)
             {

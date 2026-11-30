@@ -21,6 +21,9 @@ internal sealed partial class ShipTargetBox
             public Complex Corner(int i) => i switch { 0 => Arm, 1 => -Arm, 2 => Third, _ => -Third };
         }
 
+        /// <summary>Forgets the remembered corner shapes so they cannot continue a box measured another way.</summary>
+        public void Clear() => _shapes.Clear();
+
         public void Remember(ReadOnlySpan<int> frame, int width, int height, TargetMarkerColor color, Box box)
         {
             _shapes.Clear();
