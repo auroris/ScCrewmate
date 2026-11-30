@@ -57,7 +57,7 @@ public sealed class ControlBindingsTests
     }
 
     [Fact]
-    public void ReleaseModeUnmapsRightArrowAndHidesDumpClipFromFeatures()
+    public void ReleaseModeUnmapsRightArrow()
     {
         var stick = new FakeJoystick();
         var gunner = new TurretGunner(stick, () => default, () => true);
@@ -66,13 +66,11 @@ public sealed class ControlBindingsTests
         bool clipTriggered = false;
         local.ClipDumpRequested += () => clipTriggered = true;
 
-        Assert.DoesNotContain(local.Features.Features, f => f.Id == "dump-clip");
 
         local.OnKey(new KeyEvent(VirtualKeys.Right, IsDown: true));
         local.OnKey(new KeyEvent(VirtualKeys.Right, IsDown: false));
 
         Assert.False(clipTriggered);
-        Assert.False(local.DumpClip.Enabled);
     }
 
     [Fact]
@@ -94,7 +92,7 @@ public sealed class ControlBindingsTests
         local.OnKey(new(f9, false, IsInjected: true));
         local.OnKey(new(f9, true, IsInjected: true));
         Assert.Equal(2, requests);
-        Assert.False(local.Seat.InTurret);
+        Assert.False(local.GunnerEnabled);
         Assert.Empty(stick.Events);
     }
 
@@ -121,34 +119,34 @@ public sealed class ControlBindingsTests
         // Default Up Arrow does nothing once remapped to F7.
         local.OnKey(new(VirtualKeys.Up, true));
         local.OnKey(new(VirtualKeys.Up, false));
-        Assert.False(local.Walk.Enabled);
+        Assert.False(local.Walking);
         Assert.Empty(stick.Events);
 
         // F7 toggles walking via vJoy button 4.
         int f7 = KeyCatalog.ParseVirtualKey("F7");
         local.OnKey(new(f7, true));
         local.OnKey(new(f7, false));
-        Assert.True(local.Walk.Enabled);
+        Assert.True(local.Walking);
         Assert.Equal(["button 4 down"], stick.Events);
 
-        // W no longer cancels; I cancels.
-        local.OnKey(new(VirtualKeys.W, true));
-        Assert.True(local.Walk.Enabled);
-        local.OnKey(new(KeyCatalog.ParseVirtualKey("I"), true));
-        Assert.False(local.Walk.Enabled);
-        Assert.Equal(["button 4 down", "button 4 up"], stick.Events);
+        foreach (int key in new[] { VirtualKeys.W, KeyCatalog.ParseVirtualKey("I") })
+        {
+            local.OnKey(new(key, true));
+            Assert.False(local.Walking);
+            Assert.Equal("button 4 up", stick.Events.Last());
+            local.OnKey(new(f7, true));
+            local.OnKey(new(f7, false));
+        }
 
         // F8 toggles gunner.
         int f8 = KeyCatalog.ParseVirtualKey("F8");
         local.OnKey(new(f8, true));
         local.OnKey(new(f8, false));
-        Assert.True(local.Seat.InTurret);
-        Assert.True(local.Features.IsActive(local.Track));
-        Assert.True(local.Features.IsActive(local.Fire));
+        Assert.True(local.GunnerEnabled);
     }
 
     [Fact]
-    public void AllTurretFunctionsRouteThroughVJoyEvenWhenChatBlocksKeyboard()
+    public void AllTurretFunctionsRouteThroughVJoyWhileGameLacksKeyboardFocus()
     {
         var outputs = new OutputBindings
         {
@@ -162,7 +160,7 @@ public sealed class ControlBindingsTests
         var clock = new ManualClock();
         var stick = new FakeJoystick();
         var keyboard = new FakeKeyboard();
-        // Simulate chat open / game unfocused for keyboard, while game window remains visible for vJoy!
+        // The game is visible in the background.
         var controls = new TurretKeyboardControls(
             keyboard,
             readManualActivity: () => false,
@@ -241,28 +239,27 @@ public sealed class ControlBindingsTests
         Assert.Contains("down 11", keyboard.Events); // W scan code = 0x11
         focused = false;
         local.Tick();
-        Assert.False(local.Walk.Enabled);
+        Assert.False(local.Walking);
         Assert.Equal("up 11", keyboard.Events.Last());
     }
 
     [Fact]
-    public void ConsoleUsesConfiguredKeysForFeaturesSeatStopAndQuit()
+    public void SavingOutputsInReleasePreservesDebugHotkeysInOlderProfiles()
     {
-        var bindings = ControlBindings.LoadJson("""{"console":{"seat":"s","fire":"F","track":"V","stop":"X","quit":"E"}}""");
-        var stick = new FakeJoystick();
-        var gunner = new TurretGunner(stick, () => default, () => true);
-        var local = new LocalAgentControls(stick, gunner, () => true, bindings: bindings);
-        var console = new FeatureConsole("Agent", local.Features, TextWriter.Null, local.Seat, bindings.Console);
-        Assert.True(console.HandleKey('q'));
-        console.HandleKey('S');
-        console.HandleKey('f');
-        console.HandleKey('v');
-        Assert.True(local.Features.IsActive(local.Fire));
-        Assert.True(local.Features.IsActive(local.Track));
-        console.HandleKey('x');
-        Assert.False(local.Features.IsActive(local.Fire));
-        Assert.False(console.HandleKey('e'));
-        Assert.Equal(bindings.Console, ControlBindings.LoadJson(bindings.ToJson()).Console);
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path, """{"inputs":{"dumpClip":"F9","chatToggle":"Enter"},"console":{"seat":"T"}}""");
+            var profile = ControlBindings.LoadFile(path, false);
+            var updated = profile with { Outputs = profile.Outputs with { Fire = ActionBinding.VJoyButton(8) } };
+            updated.SaveOutputs(path, false);
+            var saved = ControlBindings.LoadFile(path);
+            Assert.Equal(KeyCatalog.ParseVirtualKey("F9"), saved.Inputs.DumpClip);
+            Assert.Equal(updated.Outputs, saved.Outputs);
+            Assert.DoesNotContain("chatToggle", saved.ToJson());
+            Assert.DoesNotContain("console", saved.ToJson());
+        }
+        finally { File.Delete(path); }
     }
 
     [Theory]
@@ -270,7 +267,6 @@ public sealed class ControlBindingsTests
     [InlineData("""{"outputs":{"turretPitch":"vjoy:axis:X-"}}""")]
     [InlineData("""{"outputs":{"targetHostile":"key:scan:0x2E"}}""")]
     [InlineData("""{"outputs":{"fire":"vjoy:axis:99"}}""")]
-    [InlineData("""{"console":{"stop":"q"}}""")]
     public void RejectsAmbiguousOrUnsupportedBindings(string json) =>
         Assert.Throws<FormatException>(() => ControlBindings.LoadJson(json));
 
@@ -297,7 +293,7 @@ public sealed class ControlBindingsTests
         Assert.Contains(vjoyControls, c => c.Id == "walk-forward" && c.Button == 4);
 
         var stick = new FakeJoystick();
-        var helper = new BindingHelper(stick, new StringWriter(), _ => Task.CompletedTask, vjoyControls);
+        var helper = new BindingHelper(stick, new StringWriter(), _ => Task.CompletedTask);
         await helper.PulseAsync(vjoyControls.Single(c => c.Id == "turret-yaw"));
         Assert.Equal(["X=-1", "reset"], stick.Events);
     }

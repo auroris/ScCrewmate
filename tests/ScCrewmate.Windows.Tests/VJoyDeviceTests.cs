@@ -199,7 +199,7 @@ public sealed class VJoyDeviceTests
     [Fact]
     public async Task ReconnectWaitsForTheSameFreeDeviceAndValidatesItsNewCapabilitiesAndNeutralReport()
     {
-        var api = new FakeVJoy();
+        var api = new FakeVJoy { ExpectedId = 7 };
         using var connection = new VJoyConnection(api, 7, [JoystickAxis.X, JoystickAxis.Y], 65);
         var previous = connection.Device;
         api.AcceptGameplay = false;
@@ -249,7 +249,7 @@ public sealed class VJoyDeviceTests
     }
 
     [Fact]
-    public async Task OwnershipLossDisarmsHeldOutputsAndRequiresFreshGameOrConsoleInput()
+    public async Task OwnershipLossDisarmsHeldOutputsAndRequiresAFreshHotkey()
     {
         var api = new FakeVJoy();
         using var connection = new VJoyConnection(api, 1, [JoystickAxis.X, JoystickAxis.Y], 1);
@@ -262,7 +262,6 @@ public sealed class VJoyDeviceTests
         var gunner = new TurretGunner(connection, () => sight, () => true, outputs: bindings.Outputs, keyboard: keyboard);
         var local = new LocalAgentControls(connection, gunner, () => true, bindings: bindings,
             keyboard: keyboard, connected: () => connection.Connected);
-        var console = new FeatureConsole("SC Crewmate", local.Features, TextWriter.Null, local.Seat);
         local.OnKey(new(VirtualKeys.Left, true));
         Assert.True(gunner.Update().Firing);
         Assert.Equal(["down"], keyboard.Events);
@@ -274,11 +273,9 @@ public sealed class VJoyDeviceTests
         await connection.MonitorAsync(local.Suspend, () => { local.Resume(); stop.Cancel(); },
             _ => { }, stop.Token, (_, _) =>
             {
-                Assert.False(local.Seat.InTurret);
-                Assert.True(local.HandleConsoleKey(console, 'T', long.MaxValue));
-                Assert.False(local.HandleConsoleKey(console, 'Q', long.MaxValue));
+                Assert.False(local.GunnerEnabled);
                 local.OnKey(new(VirtualKeys.Left, true));
-                Assert.All(local.Features.Features, f => Assert.False(f.Enabled));
+                Assert.False(local.Walking);
                 api.DeviceStatus = 1;
                 return Task.CompletedTask;
             }, TimeSpan.FromMilliseconds(1));
@@ -287,17 +284,15 @@ public sealed class VJoyDeviceTests
         local.OnKey(new(VirtualKeys.Left, true)); // auto-repeat
         local.OnKey(queuedWalkPress);            // dispatched after reconnect
         local.OnKey(new(VirtualKeys.Up, true));  // repeat of the stale walk key
-        local.HandleConsoleKey(console, 'T', queuedWalkPress.CapturedAt);
-        local.HandleConsoleKey(console, '1', queuedWalkPress.CapturedAt);
         local.Tick();
         Assert.False(gunner.Update().Firing);
-        Assert.False(local.Seat.InTurret);
-        Assert.All(local.Features.Features, f => Assert.False(f.Enabled));
+        Assert.False(local.GunnerEnabled);
+        Assert.False(local.Walking);
         // Ownership was already lost. The only neutral report belongs to the new session.
         Assert.Equal(["relinquish", "acquire", "neutral"], api.Calls);
         local.OnKey(new(VirtualKeys.Up, false));
         local.OnKey(new(VirtualKeys.Up, true));
-        Assert.True(local.Walk.Enabled);
+        Assert.True(local.Walking);
         Assert.Equal("axis 49 50", api.Calls.Last());
     }
 
@@ -327,7 +322,7 @@ public sealed class VJoyDeviceTests
         var local = new LocalAgentControls(connection, new TurretGunner(connection, () => default, () => true),
             () => true, connected: () => connection.Connected);
         local.OnKey(new(VirtualKeys.Up, true));
-        Assert.True(local.Walk.Enabled);
+        Assert.True(local.Walking);
         var countdown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var helper = new BindingHelper(connection.Device, TextWriter.Null, _ => countdown.Task);
         var pendingPulse = helper.PulseAsync(ControlMap.Fire);
@@ -341,9 +336,9 @@ public sealed class VJoyDeviceTests
         await connection.MonitorAsync(local.Suspend, () =>
         {
             local.Resume();
-            Assert.False(local.Walk.Enabled);
+            Assert.False(local.Walking);
             local.OnKey(new(VirtualKeys.Up, true));
-            Assert.False(local.Walk.Enabled);
+            Assert.False(local.Walking);
             if (++resumes == 1)
             {
                 // Losing the replacement must start a new recovery cycle.
@@ -374,6 +369,65 @@ public sealed class VJoyDeviceTests
         Assert.Equal(["acquire", "neutral", "neutral", "relinquish"], api.Calls);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void UnavailableSelectionNeverAcquiresWritesOrReleasesAnyDevice(int status)
+    {
+        var api = new FakeVJoy { DeviceStatus = status };
+        Assert.Throws<InvalidOperationException>(() => new VJoyConnection(api, 9, [], 1));
+        Assert.Equal([9u], api.StatusIds);
+        Assert.Empty(api.Calls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LosingOwnershipBetweenPollsSkipsTheCleanupWrite(bool closing)
+    {
+        var api = new FakeVJoy { ExpectedId = 4 };
+        using var device = new VJoyDevice(api, deviceId: 4);
+        api.Calls.Clear();
+        api.DeviceStatus = 2;
+        api.AcceptGameplay = false;
+        var error = Assert.Throws<VJoyOutputException>(() =>
+        {
+            if (closing) device.Dispose();
+            else device.SetButton(1, true);
+        });
+        Assert.Contains("ownership was lost", error.Message);
+        Assert.Equal(closing ? ["relinquish"] : new[] { "button 1 True", "relinquish" }, api.Calls);
+    }
+
+    [Fact]
+    public async Task ReconnectingRequiresTheButtonsFromTheLastSavedMapping()
+    {
+        var api = new FakeVJoy { ExpectedId = 6, Buttons = 8 };
+        var profile = ControlBindings.DefaultRelease;
+        using var connection = new VJoyConnection(api, 6, profile.RequiredVJoyAxes(), 1);
+        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".json");
+        try
+        {
+            var updated = profile with { Outputs = profile.Outputs with { Fire = ActionBinding.VJoyButton(8) } };
+            connection.SaveMapping(updated, path, false);
+            api.AcceptGameplay = false;
+            Assert.Throws<VJoyOutputException>(() => connection.SetButton(8, true));
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            int attempts = 0;
+            List<string> messages = [];
+            await connection.MonitorAsync(() => { }, stop.Cancel, messages.Add, stop.Token, (_, _) =>
+            {
+                api.Buttons = ++attempts == 1 ? 7 : 8;
+                return Task.CompletedTask;
+            }, TimeSpan.FromHours(1));
+            Assert.Equal(2, attempts);
+            Assert.Contains(messages, m => m.Contains("at least 8 button(s)"));
+            Assert.Equal(8, connection.Device.ButtonCount);
+        }
+        finally { File.Delete(path); }
+    }
+
     private sealed class RecordingKeyboard : IKeyboardOutput
     {
         public List<string> Events { get; } = [];
@@ -381,7 +435,7 @@ public sealed class VJoyDeviceTests
         public void KeyUp(ushort scanCode) => Events.Add("up");
     }
 
-    private sealed class FakeVJoy : IVJoyInterface
+    internal sealed class FakeVJoy : IVJoyInterface
     {
         public List<string> Calls { get; } = [];
         public List<uint> RangeRequests { get; } = [];
@@ -402,43 +456,55 @@ public sealed class VJoyDeviceTests
         public List<uint> StatusIds { get; } = [];
         public int Buttons { get; set; } = 128;
         public bool CanAcquire { get; set; } = true;
+        public uint? ExpectedId { get; init; }
+        private uint Check(uint id)
+        {
+            if (ExpectedId.HasValue) Assert.Equal(ExpectedId.Value, id);
+            return id;
+        }
         public int Status(uint id)
         {
-            StatusIds.Add(id);
+            StatusIds.Add(Check(id));
             return DeviceStatus;
         }
         public bool Acquire(uint id)
         {
+            Check(id);
             Calls.Add("acquire");
             if (CanAcquire) DeviceStatus = 0;
             return CanAcquire;
         }
         public void Relinquish(uint id)
         {
+            Check(id);
             Calls.Add("relinquish");
             if (DeviceStatus == 0) DeviceStatus = 1;
         }
-        public int ButtonCount(uint id) => Buttons;
-        public int AxisExists(uint id, uint usage) => Ranges.ContainsKey(usage) ? 1 : Absent;
+        public int ButtonCount(uint id) { Check(id); return Buttons; }
+        public int AxisExists(uint id, uint usage) { Check(id); return Ranges.ContainsKey(usage) ? 1 : Absent; }
         public bool TryGetRange(uint id, uint usage, out int min, out int max)
         {
+            Check(id);
             RangeRequests.Add(usage);
             (min, max) = Ranges[usage];
             return RangeReadable;
         }
         public bool WriteAxis(uint id, uint usage, int value)
         {
+            Check(id);
             Calls.Add($"axis {usage} {value}");
             return AcceptGameplay;
         }
         public bool WriteButton(uint id, byte button, bool pressed)
         {
+            Check(id);
             Calls.Add($"button {button} {pressed}");
             if (ButtonError is not null) throw ButtonError;
             return AcceptGameplay;
         }
         public bool WritePosition(uint id, VJoyPosition position)
         {
+            Check(id);
             Assert.Equal(id, (uint)position.Device);
             Reports.Add(MemoryMarshal.AsBytes(new ReadOnlySpan<VJoyPosition>(in position)).ToArray());
             Calls.Add("neutral");

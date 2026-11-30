@@ -15,7 +15,6 @@ work, and the order in which the features are built.
 | Toggle gunner | Agent | Local keyboard | Left Arrow enables or disables tracking, green-ring firing and unreachable-target cycling together. The operator selects the target in the game. |
 | Cycle unreachable targets | Agent | Screen and gunner output | Tap 5 for the next hostile after sustained traverse-limit bars or a stuck slew. |
 | Diagnostic clip | SC Crewmate (Debug build) | Local keyboard | By default, Right Arrow records 10 seconds of raw frames and per-frame detail. |
-| Turret gate | Agent | Manual switch, later telemetry | Turret features act only while the alt sits in a turret. |
 | Position | Agent | Screen | Read the coordinates from the debug overlay, or send `/showlocation` and read the clipboard. Confirm which works on the current build first. |
 | Store terminals | Not yet assigned | Screen | Recognise the item and price text on a terminal and store it in SQLite. |
 
@@ -61,16 +60,11 @@ The agent runs on the alt PC, where it listens for the local arrow keys, capture
 game window and feeds vJoy. It needs nothing from the main PC. The earlier main-PC remote,
 its keyboard autorun and its UDP link to the agent were removed.
 
-The agent builds its feature list on `ScCrewmate.Core`. A feature implementation
-subscribes to `FeatureSet.ActiveChanged` and starts or stops its work when the event fires.
-The event covers the user's switch and the turret gate together.
-
-`ISeatGate` supplies the turret state. `ManualSeatGate` is set by Left Arrow and by the
-console's `T` switch. A telemetry-backed gate replaces it when the service is reachable.
+The crewmate window shows the active hotkeys, maps game actions to outputs, and pulses individual controls for binding in Star Citizen. Left Arrow operates the gunner as a unit.
 
 ## Milestones
 
-1. **Console and feature switches.** Done: both programs list and toggle their features.
+1. **Operator window.** The Hotkeys page shows the current walking and gunner state.
 2. **Local input.** Agent uses Up Arrow for walking, Left Arrow for the gunner and Right
    Arrow for diagnostic clips. The on-foot Y binding was confirmed in game.
 3. **Auto-fire.** Implemented with window capture and a bright-green circumference check.

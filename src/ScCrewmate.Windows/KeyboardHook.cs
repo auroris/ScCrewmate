@@ -17,7 +17,6 @@ public sealed class KeyboardHook : IDisposable
     private const int WM_SYSKEYDOWN = 0x0104;
     private const uint WM_QUIT = 0x0012;
     private const uint LLKHF_INJECTED = 0x10;
-    private const uint LLKHF_ALTDOWN = 0x20;
 
     private readonly Channel<KeyEvent> _events =
         Channel.CreateUnbounded<KeyEvent>(new UnboundedChannelOptions { SingleReader = true });
@@ -27,7 +26,6 @@ public sealed class KeyboardHook : IDisposable
     private readonly HookProc? _mouseCallback;
     private readonly Lock _activityLock = new();
     private readonly HashSet<int> _held = [];
-    private readonly Dictionary<int, long> _lastPress = [];
     private bool _hadInput;
     private uint _threadId;
     private int _startError;
@@ -69,15 +67,8 @@ public sealed class KeyboardHook : IDisposable
         {
             _hadInput = true;
             if (!down) _held.Remove(key);
-            else if (_held.Add(key)) _lastPress[key] = System.Diagnostics.Stopwatch.GetTimestamp();
+            else _held.Add(key);
         }
-    }
-
-    // Console.ReadKey returns repeats as ordinary keys. Associate each one with
-    // the original press so holding a console shortcut cannot rearm on reconnect.
-    public long LastPress(ConsoleKey key)
-    {
-        lock (_activityLock) return _lastPress.GetValueOrDefault((int)key, long.MaxValue);
     }
 
     // Windows calls the hook on the thread that installed it, and that thread must pump
@@ -122,7 +113,7 @@ public sealed class KeyboardHook : IDisposable
         {
             var data = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
             var isDown = wParam is WM_KEYDOWN or WM_SYSKEYDOWN;
-            // The agent can send the same key the operator uses as a hotkey or types in chat.
+            // The agent can send the same key the operator uses as a hotkey.
             // Moonlight also injects key events, but only this process sets EventTag.
             if ((data.flags & LLKHF_INJECTED) != 0 && data.dwExtraInfo == SendInputKeyboard.EventTag)
                 return CallNextHookEx(0, code, wParam, lParam);
@@ -131,8 +122,7 @@ public sealed class KeyboardHook : IDisposable
             _events.Writer.TryWrite(new KeyEvent(
                 (int)data.vkCode,
                 isDown,
-                (data.flags & LLKHF_INJECTED) != 0,
-                (data.flags & LLKHF_ALTDOWN) != 0));
+                (data.flags & LLKHF_INJECTED) != 0));
         }
 
         return CallNextHookEx(0, code, wParam, lParam);

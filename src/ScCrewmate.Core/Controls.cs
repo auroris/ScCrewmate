@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Nodes;
 
 namespace ScCrewmate.Core;
 
@@ -174,30 +175,9 @@ public sealed record InputBindings
     public int? ToggleGunner { get; init; } = VirtualKeys.Left;
     public int? DumpClip { get; init; } = VirtualKeys.Right;
     public IReadOnlyList<int> WalkCancel { get; init; } = [VirtualKeys.W, VirtualKeys.A, VirtualKeys.S, VirtualKeys.D];
-    public int? ChatToggle { get; init; } = VirtualKeys.Enter;
-    public int? ChatClose { get; init; } = VirtualKeys.Escape;
+    public IEnumerable<int> MovementKeys => new[] { VirtualKeys.W, VirtualKeys.A, VirtualKeys.S, VirtualKeys.D }.Concat(WalkCancel).Distinct();
 }
 
-/// <summary>Single-character commands read while the operator console has focus.</summary>
-public sealed record ConsoleBindings
-{
-    public char Seat { get; init; } = 'T';
-    public char Fire { get; init; } = '1';
-    public char Track { get; init; } = '2';
-    public char Cycle { get; init; } = '3';
-    public char Stop { get; init; } = 'K';
-    public char Quit { get; init; } = 'Q';
-
-    internal void Validate()
-    {
-        char[] keys = [Seat, Fire, Track, Cycle, Stop, Quit];
-        if (keys.Any(k => char.IsControl(k) || char.IsWhiteSpace(k)) ||
-            keys.Select(char.ToUpperInvariant).Distinct().Count() != keys.Length)
-            throw new FormatException("Choose a different printable character for each console command.");
-    }
-}
-
-/// <summary>Game controls the agent sends to Star Citizen via vJoy or the keyboard.</summary>
 public sealed record OutputBindings
 {
     public AxisBinding TurretYaw { get; init; } = new(JoystickAxis.X);
@@ -213,7 +193,6 @@ public sealed record ControlBindings
 {
     public InputBindings Inputs { get; init; } = new();
     public OutputBindings Outputs { get; init; } = new();
-    public ConsoleBindings Console { get; init; } = new();
 
     public static ControlBindings Default { get; } = new();
 
@@ -313,8 +292,6 @@ public sealed record ControlBindings
                 WalkCancel = i.WalkCancel is not null
                     ? [.. i.WalkCancel.Select(KeyCatalog.ParseVirtualKey)]
                     : inputs.WalkCancel,
-                ChatToggle = i.HasChatToggle ? ParseOptionalVirtualKey(i.ChatToggle) : inputs.ChatToggle,
-                ChatClose = i.HasChatClose ? ParseOptionalVirtualKey(i.ChatClose) : inputs.ChatClose,
             };
         }
 
@@ -332,24 +309,50 @@ public sealed record ControlBindings
             };
         }
 
+        ValidateOutputs(outputs);
+        int?[] shortcuts = [inputs.ToggleWalk, inputs.ToggleGunner, inputs.DumpClip];
+        var duplicate = shortcuts.OfType<int>().Concat(inputs.MovementKeys).GroupBy(k => k).FirstOrDefault(g => g.Count() > 1);
+        if (duplicate is not null)
+            throw new FormatException($"Multiple input actions use {KeyCatalog.FormatVirtualKey(duplicate.Key)}. Assign each a separate key.");
+        return new ControlBindings { Inputs = inputs, Outputs = outputs };
+    }
+
+    public static void ValidateOutputs(OutputBindings outputs)
+    {
         // Walking and turret operation are mutually exclusive, so walking may share any turret output.
         ActionBinding[] turretOutputs = [ActionBinding.VJoyAxis(outputs.TurretYaw.Axis),
             ActionBinding.VJoyAxis(outputs.TurretPitch.Axis), outputs.Fire, outputs.TargetHostile, outputs.RecenterTurret];
         var shared = turretOutputs.GroupBy(b => (b.Kind, b.Axis, b.Button, b.ScanCode)).FirstOrDefault(g => g.Count() > 1);
         if (shared is not null)
             throw new FormatException($"Multiple turret actions use {shared.First().Describe()}. Assign each a separate control.");
-
-        int?[] shortcuts = [inputs.ToggleWalk, inputs.ToggleGunner, inputs.DumpClip, inputs.ChatToggle, inputs.ChatClose];
-        var duplicate = shortcuts.OfType<int>().Concat(inputs.WalkCancel.Distinct()).GroupBy(k => k).FirstOrDefault(g => g.Count() > 1);
-        if (duplicate is not null)
-            throw new FormatException($"Multiple input actions use {KeyCatalog.FormatVirtualKey(duplicate.Key)}. Assign each a separate key.");
-        var console = dto.Console ?? new ConsoleBindings();
-        console.Validate();
-        return new ControlBindings { Inputs = inputs, Outputs = outputs, Console = console };
     }
 
     public static ControlBindings LoadFile(string path, bool allowDumpClip = true) =>
         LoadJson(File.ReadAllText(path), allowDumpClip);
+
+    /// <summary>Replace the output mapping atomically, preserving inputs shared by Release and Debug.</summary>
+    public void SaveOutputs(string path, bool debug)
+    {
+        ValidateOutputs(Outputs);
+        var options = new JsonNodeOptions { PropertyNameCaseInsensitive = true };
+        string json = ToJson(debug);
+        if (File.Exists(path))
+        {
+            var document = JsonNode.Parse(File.ReadAllText(path), options,
+                new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })
+                as JsonObject ?? throw new FormatException("The controls file must contain a JSON object.");
+            document["outputs"] = JsonNode.Parse(json)!["outputs"]!.DeepClone();
+            json = document.ToJsonString(JsonOptions);
+        }
+        LoadJson(json, debug);
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temporary, json + Environment.NewLine);
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally { File.Delete(temporary); }
+    }
 
     /// <summary>Serializes this control profile to readable JSON.</summary>
     public string ToJson(bool includeDumpClip = true)
@@ -357,7 +360,6 @@ public sealed record ControlBindings
         var payload = new Dictionary<string, object>
         {
             ["inputs"] = BuildInputMap(includeDumpClip),
-            ["console"] = Console,
             ["outputs"] = new Dictionary<string, string>
             {
                 ["turretYaw"] = Outputs.TurretYaw.ToConfigString(),
@@ -381,8 +383,7 @@ public sealed record ControlBindings
         if (includeDumpClip)
             map["dumpClip"] = Inputs.DumpClip is { } dc ? KeyCatalog.FormatVirtualKey(dc) : null;
         map["walkCancel"] = Inputs.WalkCancel.Select(KeyCatalog.FormatVirtualKey).ToArray();
-        map["chatToggle"] = Inputs.ChatToggle is { } ct ? KeyCatalog.FormatVirtualKey(ct) : null;
-        map["chatClose"] = Inputs.ChatClose is { } cc ? KeyCatalog.FormatVirtualKey(cc) : null;
+
         return map;
     }
 
@@ -395,24 +396,23 @@ public sealed record ControlBindings
     {
         public InputBindingsDto? Inputs { get; set; }
         public OutputBindingsDto? Outputs { get; set; }
-        public ConsoleBindings? Console { get; set; }
+        // Accept retired fields in existing profiles. They have no runtime behavior.
+        public JsonElement? Console { get; set; }
     }
 
     private sealed class InputBindingsDto
     {
-        private string? _toggleWalk, _toggleGunner, _dumpClip, _chatToggle, _chatClose;
+        private string? _toggleWalk, _toggleGunner, _dumpClip;
         public bool HasToggleWalk { get; private set; }
         public bool HasToggleGunner { get; private set; }
         public bool HasDumpClip { get; private set; }
-        public bool HasChatToggle { get; private set; }
-        public bool HasChatClose { get; private set; }
 
         public string? ToggleWalk { get => _toggleWalk; set { _toggleWalk = value; HasToggleWalk = true; } }
         public string? ToggleGunner { get => _toggleGunner; set { _toggleGunner = value; HasToggleGunner = true; } }
         public string? DumpClip { get => _dumpClip; set { _dumpClip = value; HasDumpClip = true; } }
         public string[]? WalkCancel { get; set; }
-        public string? ChatToggle { get => _chatToggle; set { _chatToggle = value; HasChatToggle = true; } }
-        public string? ChatClose { get => _chatClose; set { _chatClose = value; HasChatClose = true; } }
+        public JsonElement? ChatToggle { get; set; }
+        public JsonElement? ChatClose { get; set; }
     }
 
     private sealed class OutputBindingsDto
@@ -523,6 +523,8 @@ public static class KeyCatalog
         }
         return map;
     }
+
+    public static IEnumerable<ActionBinding> KeyboardOutputs => Entries.Select(entry => ActionBinding.Keyboard(entry.ScanCode, entry.Name));
 
     public static int ParseVirtualKey(string text)
     {

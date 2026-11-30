@@ -14,33 +14,39 @@ on the second PC, or use a KVM switch to share your keyboard, video, and mouse b
 ## Install on the second PC
 
 1. Install the **.NET 11 Desktop Runtime for Windows x64**. Select **x64** under **.NET Desktop Runtime** on the [Microsoft .NET 11 download page](https://dotnet.microsoft.com/en-us/download/dotnet/11.0).
-2. Install the **vJoy** driver. Open **Configure vJoy** and enable device 1 with X, Y, and at least one button for the default bindings. [Download vJoy for Windows](https://github.com/BrunnerInnovation/vJoy/releases/tag/v2.2.2.0).
+2. Install **vJoy**. In **Configure vJoy**, choose a device number you can dedicate to SC Crewmate. If another tool uses #1, add an unused number such as #2. Enable X, Y, and at least one button for the default mapping. For the full binding panel, enable all eight axes and buttons 1–8. [Download vJoy for Windows](https://github.com/BrunnerInnovation/vJoy/releases/tag/v2.2.2.0).
 3. Download `SC-Crewmate-<version>-win-x64.zip` and extract the entire archive into one folder. Both executables use the DLLs and the `models` folder beside them. [SC Crewmate releases](https://github.com/auroris/ScCrewmate/releases).
-4. Open PowerShell in the extracted folder and run `.\crewmate.exe --bind`. In the game, open the advanced **Joystick / HOTAS** keybindings. Type a number in the helper, then select the matching game action during the five-second countdown. The helper moves the chosen axis or holds the button for one second. Bind Y separately for turret pitch and on-foot **Move Forward / Backward**. Press **Q** in the helper when finished.
-5. Start `crewmate.exe` and focus the game. To check steering before enabling fire, seat the character in the turret, press **T** and then **2** in the crewmate console, and select a target in the game. Press **K** in the console to stop.
+4. Open `crewmate.exe` and select your dedicated vJoy number. The crewmate remembers the number for both builds. Its window shows **SC Crewmate · vJoy #N**. Windows and the game use vJoy’s driver-provided name.
+5. In Star Citizen, open the advanced **Joystick / HOTAS** keybindings. In the crewmate window, open **3 Bind in game**. Click **X +**, then select the turret yaw binding in the game within five seconds. The crewmate moves the axis for one second and releases it. Repeat for pitch, fire, and walking. With the defaults, bind Y separately under turret pitch and on-foot **Move Forward / Backward**.
+
+## Use the crewmate window
+
+Click a page or press its number while the crewmate window has focus.
+
+| Page | What you can do |
+|---|---|
+| **1 Hotkeys** | See your shortcuts and whether walking or the gunner is active. **Stop all controls** releases both. |
+| **2 Map controls** | Assign each game action to an output on the selected device. **Save mapping** stops active controls, saves the profile, and applies it immediately. |
+| **3 Bind in game** | Send either end of each available axis or any numbered button to the game. The panel labels controls already assigned to actions. Opening this page stops gameplay controls. Choose **Cancel pulse** or leave the page to release a pending or held pulse. |
+
+**Change device** opens the number picker. SC Crewmate only acquires the chosen number when it is free. It reads that device’s capabilities and leaves other numbers available to their owners. Use a dedicated number because opening and closing a connection centers its axes and releases its buttons.
 
 ## Controls during play
 
-| Where | Default key | What it does |
-|---|---|---|
-| Game, in the turret | Left Arrow | Toggles tracking, green-ring firing, and unreachable-target cycling together. Enabling the gunner releases walking. |
-| Game, on foot | Up Arrow | Holds forward movement until you press Up Arrow again or tap a movement key. |
-| Game | W, A, S, D | Cancels walking. Typing these letters in chat leaves vJoy walking active. Enter toggles chat and Escape closes it. |
-| Crewmate console | T | Toggles the manual turret seat switch for operating features individually. |
-| Crewmate console | 1, 2, 3 | Toggles firing, tracking, or unreachable-target cycling, respectively. |
-| Crewmate console | K, Q | K releases all active controls. Q releases them and exits. |
+| Default key | What it does |
+|---|---|
+| **Up Arrow** | With the game focused and the gunner off, starts or stops walking forward. |
+| **W, A, S, D** | Any press stops auto-walk, including while typing in chat or using another window on the second PC. |
+| **Left Arrow** | With the game focused, turns the whole gunner on or off. Enabling it releases walking and starts tracking, green-ring firing, and target cycling. |
+| **Right Arrow** (Debug) | Records a ten-second diagnostic clip. |
 
 The game receives your hotkeys as usual. vJoy steering and firing continue while the game
-window is visible, including when you switch focus. Minimizing or closing the game releases turret
-controls. vJoy walking can continue while minimized and stops when the game closes. Actions
-mapped to keyboard output require game focus and closed chat.
+window is visible. Minimizing or closing the game releases turret controls. vJoy walking can
+continue while minimized and stops when the game closes. Keyboard outputs require game focus.
 
-If vJoy rejects a control update, SC Crewmate attempts one neutral report and releases the device.
-If the device disconnects, the crewmate turns off its controls, releases held keys, and shows
-**Waiting for vJoy device**. It retries the same device after 1, 2, and 4 seconds, then every
-5 seconds. **Connected** means the mapped axes and buttons are available and vJoy accepted a
-neutral report. Press and release your walking or gunner hotkey again to resume, or use the
-console switches. In the binding helper, select a binding again after reconnection.
+If the device disconnects, the crewmate releases its controls and shows **Waiting for vJoy device**.
+It retries the same number after 1, 2, and 4 seconds, then every 5 seconds. Once **Connected**
+returns, make a fresh hotkey press to resume, or select a new pulse on the binding page.
 
 The gunner taps the target control after one second with no selected contact, retries at
 intervals of at least five seconds, and can cycle when the sight reaches its traverse limit or
@@ -49,9 +55,10 @@ New input ends the hold.
 
 ## Remap controls
 
-Copy `controls.example.json` to `controls.json` beside the executables, edit it, and restart your
-crewmate. Both builds read the same file. You can also select a profile with
-`.\crewmate.exe --controls-file my-controls.json`. Omitted settings keep their defaults.
+Use **2 Map controls** to change the outputs. For custom hotkeys, edit `controls.json` beside
+the executables and restart. If you have yet to save a mapping, copy `controls.example.json` to
+`controls.json` first. Both builds read the same file. To use a different profile, run
+`.\\crewmate.exe --controls-file my-controls.json`. Omitted settings keep their defaults.
 
 | Game action | Profile setting under `outputs` | Default |
 |---|---|---|
@@ -63,7 +70,7 @@ crewmate. Both builds read the same file. You can also select a profile with
 | Recenter turret | `recenterTurret` | `key:C` |
 
 For example, this complete profile puts **every game output through vJoy** and moves the gunner
-hotkey to **F8**. Enable buttons 1–3 on the device and run the binding helper again to assign
+hotkey to **F8**. Enable buttons 1–3 on the device and open **3 Bind in game** to assign
 buttons 2 and 3 to targeting and recentering in the game.
 
 ```json
@@ -81,23 +88,22 @@ Yaw and pitch take separate vJoy axes. Choose `X`, `Y`, `Z`, `RotationX`, `Rotat
 vJoy button from 1 to 128, one end of an axis such as `vjoy:axis:Z-`, or a key such as
 `key:Space`. Walking can share a turret output because the two operate at different times.
 
-Under `inputs`, change `toggleWalk`, `toggleGunner`, `walkCancel` (a list), `chatToggle`,
-`chatClose`, or the Debug-only `dumpClip`. Use key names such as `Up`, `F8`, and `Escape`.
-Set a single hotkey to `null` to unassign it, or use `[]` to clear the walking cancellation
-keys. The `console` section sets the single-character commands shown in the crewmate console.
+Under `inputs`, set `toggleWalk`, `toggleGunner`, or the Debug-only `dumpClip` to a key
+name such as `Up`, `F8`, or `Escape`. Use `null` to unassign a shortcut. Add other
+walking cancellation keys to the `walkCancel` list. W, A, S, and D always cancel walking.
 
 ## Release and Debug
 
 | Executable | Behavior |
 |---|---|
-| `crewmate.exe` | Shows feature status and operating errors in the console. Diagnostic logging, screenshots, and recording are disabled. Right Arrow has no default action. |
+| `crewmate.exe` | Shows activity and connection status in the window. Diagnostic logging, screenshots, and recording are disabled. Right Arrow has no default action. |
 | `crewmate-debug.exe` | Writes the turret CSV, per-frame diagnostics, and HUD screenshots. Right Arrow records ten seconds of raw frames and detailed logs, even with the gunner off. Pressing it again extends the clip. |
 
-Debug prints the log path at startup. An extracted install uses `%LOCALAPPDATA%\ScCrewmate\logs`.
+Debug shows the log path on the Hotkeys page. An extracted install uses `%LOCALAPPDATA%\ScCrewmate\logs`.
 A source checkout uses `captures/runs/`. Pass `--record-raw` to Debug for continuous raw recording,
 or `--debug` to center the stick immediately when the last tracking cue disappears.
 
-Both builds accept `--vjoy-device <1–16>` (default 1), `--target-color red|white|auto`
+Both builds accept `--bind` to open the binding page directly, `--vjoy-device <1–16>` to override the saved number for this run, `--target-color red|white|auto`
 (default `red`), and `--game-window <title>` (default `Star Citizen`). Window-title patterns
 accept a leading or trailing `*`. Separate multiple patterns with a semicolon inside quotes.
 The default detector combines pixel rules with the bundled model. Use `--detector rules`,

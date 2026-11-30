@@ -106,7 +106,7 @@ jobs:
           }
 
           # A shared profile includes the Debug shortcut. Release ignores it.
-          & "$stage/crewmate-debug.exe" --write-controls "$stage/controls.example.json"
+          & "$stage/crewmate-debug.exe" --write-controls "$stage/controls.example.json" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'Failed to generate controls.example.json.' }
 
           $files = Get-ChildItem -LiteralPath $stage | Where-Object Extension -NotIn '.lib', '.pdb'
@@ -118,7 +118,7 @@ jobs:
           }
           foreach ($exe in 'crewmate.exe', 'crewmate-debug.exe') {
             $profile = Join-Path $env:RUNNER_TEMP "$exe.json"
-            & "$unpacked/$exe" --controls-file "$unpacked/controls.example.json" --write-controls $profile
+            & "$unpacked/$exe" --controls-file "$unpacked/controls.example.json" --write-controls $profile | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "$exe could not load the packaged controls." }
             $clipKey = (Get-Content -Raw $profile | ConvertFrom-Json).inputs.dumpClip
             if (($exe -eq 'crewmate-debug.exe' -and $clipKey -ne 'Right') -or

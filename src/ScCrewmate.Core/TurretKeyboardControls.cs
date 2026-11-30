@@ -17,19 +17,18 @@ public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> 
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private readonly UnreachableTargetDetector _unreachable = new();
     private readonly ActionOutput _output = new(joystick, keyboard);
-    private readonly ActionBinding _targetBinding = (outputs ?? ControlBindings.Default.Outputs).TargetHostile;
-    private readonly ActionBinding _recenterBinding = (outputs ?? ControlBindings.Default.Outputs).RecenterTurret;
+    private ActionBinding _targetBinding = (outputs ?? ControlBindings.Default.Outputs).TargetHostile;
+    private ActionBinding _recenterBinding = (outputs ?? ControlBindings.Default.Outputs).RecenterTurret;
     private readonly Func<bool> _vjoyAllowed = vjoyOutputAllowed ?? (() => true);
     private TimeSpan? _idleSince, _recenterDown;
     private TimeSpan? _targetMissingSince, _targetDown, _lastTargetTap, _lastHud;
     private TimeSpan? _cycleSettleUntil, _lastUnreachableCycleAt;
     private bool _gunnerWasActive;
-    private volatile bool _cycleUnreachableEnabled = true;
 
-    public bool CycleUnreachableEnabled
+    internal void ChangeOutputs(OutputBindings outputs)
     {
-        get => _cycleUnreachableEnabled;
-        set => _cycleUnreachableEnabled = value;
+        _targetBinding = outputs.TargetHostile;
+        _recenterBinding = outputs.RecenterTurret;
     }
 
     public int UnreachableCycleCount { get; private set; }
@@ -110,8 +109,7 @@ public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> 
         bool missingContact = sight.Ring == AimRing.Idle && sight.Cue == TargetCue.None && !sight.SelectedContactVisible;
         if (missingContact)
         {
-            if (_cycleUnreachableEnabled) _unreachable.Update(sample, now, manualActivity);
-            else _unreachable.Reset();
+            _unreachable.Update(sample, now, manualActivity);
             _targetMissingSince ??= now;
             if (now - _targetMissingSince.Value >= ContactLossDelay &&
                 (_lastTargetTap is null || now - _lastTargetTap >= TargetRetryInterval))
@@ -123,12 +121,6 @@ public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> 
         }
 
         _targetMissingSince = null;
-        if (!_cycleUnreachableEnabled)
-        {
-            _unreachable.Reset();
-            return;
-        }
-
         var reason = _unreachable.Update(sample, now, manualActivity);
         if (reason != UnreachableReason.None && _targetDown is null)
         {

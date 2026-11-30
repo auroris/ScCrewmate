@@ -174,7 +174,6 @@ public sealed class BurstClipRecorderTests : IDisposable
         local.OnKey(new(VirtualKeys.Right, true));
         local.OnKey(new(VirtualKeys.Right, false));
         Assert.Equal(1, requests);
-        Assert.True(local.DumpClip.Enabled);
 
         // Unfocused press is ignored.
         focused = false;

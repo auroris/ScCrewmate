@@ -53,7 +53,7 @@ brackets are obscured. With auto-fire enabled, a green ring holds the configured
 An idle or unreadable ring, or a second consecutive missed capture, releases it
 immediately. If a HUD read throws an error, your crewmate releases the trigger and centers the
 stick immediately. A fresh reading can resume steering and firing.
-The console stop command releases all active controls.
+On the Hotkeys page, **Stop all controls** releases walking and turret inputs.
 
 The HUD regression images cover three arrow directions, close and distant targets,
 cleared targets, rolled ship boxes, and nameplates obscured by the sight or gun-count display.
@@ -121,7 +121,7 @@ supply the sight position, the ring color and the traverse-limit bars.
 `--detector yolo` uses only the model for markers. `--detector rules` skips the model.
 `--detector hybrid` is `auto` that refuses to start without the model. In `auto` mode a
 missing model falls back to rules. If the model throws during play, your crewmate switches to rules for
-the rest of the run and reports it in the console.
+the rest of the run and reports it in the crewmate window.
 
 The bundled model takes RGB bytes and scales them itself. `--model` also accepts a plain
 Ultralytics export with float input, which your crewmate detects at load time.

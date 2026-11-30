@@ -17,7 +17,7 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
 {
     private readonly Lock _sync = new();
     private readonly TurretController _controller = new();
-    private readonly OutputBindings _outputs = outputs ?? ControlBindings.Default.Outputs;
+    private OutputBindings _outputs = outputs ?? ControlBindings.Default.Outputs;
     private readonly ActionOutput _actionOutput = new(joystick, keyboard);
     private bool _track, _autoFire;
     private bool _firing, _followingBrackets;
@@ -43,6 +43,15 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
             if (!keepAxes) ResetTracking();
             try { Apply(keepAxes ? _x : 0, keepAxes ? _y : 0, _firing && _autoFire); }
             finally { if (disabled) keyboardControls?.Reset(); }
+        }
+    }
+
+    internal void ChangeOutputs(OutputBindings outputs)
+    {
+        lock (_sync)
+        {
+            _outputs = outputs;
+            keyboardControls?.ChangeOutputs(outputs);
         }
     }
 

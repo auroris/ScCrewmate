@@ -73,49 +73,53 @@ public static class JoystickMath
 /// Operates one control at a time so the game's keybinding screen can capture it. Select a
 /// binding in the game during the countdown; the control then moves and the game records it.
 /// </summary>
-public sealed class BindingHelper(IJoystickOutput joystick, TextWriter output, Func<TimeSpan, Task>? delay = null,
-    IReadOnlyList<GameControl>? controls = null)
+public sealed class BindingHelper(IJoystickOutput joystick, TextWriter output, Func<TimeSpan, Task>? delay = null)
 {
     public static readonly TimeSpan Countdown = TimeSpan.FromSeconds(5);
     public static readonly TimeSpan PulseLength = TimeSpan.FromSeconds(1);
 
     private readonly Func<TimeSpan, Task> _delay = delay ?? Task.Delay;
-    public IReadOnlyList<GameControl> Controls { get; } = controls ?? ControlMap.All;
 
-    public void List()
+    private readonly Lock _sync = new();
+    private bool _held;
+
+    // Cancel and release before the page allows gameplay again. The old pulse's finally
+    // can then run later without resetting output from a new gameplay session.
+    public void Release()
     {
-        for (var i = 0; i < Controls.Count; i++)
+        lock (_sync)
         {
-            var control = Controls[i];
-            output.WriteLine($"  [{i + 1}] {control.Name,-32} {control.Describe()}");
+            if (!_held) return;
+            _held = false;
+            joystick.Reset();
         }
     }
 
-    public async Task PulseAsync(GameControl control)
+    public async Task PulseAsync(GameControl control, CancellationToken stop = default)
     {
         for (var seconds = (int)Countdown.TotalSeconds; seconds > 0; seconds--)
         {
+            stop.ThrowIfCancellationRequested();
             output.WriteLine($"  {control.Name}: moving in {seconds}...");
-            await _delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            await _delay(TimeSpan.FromSeconds(1)).WaitAsync(stop).ConfigureAwait(false);
         }
 
         try
         {
-            if (control.Axis is { } axis)
+            lock (_sync)
             {
-                joystick.SetAxis(axis, control.Direction < 0 ? -1 : 1);
-            }
-            else
-            {
-                joystick.SetButton(control.Button!.Value, true);
+                stop.ThrowIfCancellationRequested();
+                _held = true;
+                if (control.Axis is { } axis) joystick.SetAxis(axis, control.Direction < 0 ? -1 : 1);
+                else joystick.SetButton(control.Button!.Value, true);
             }
 
             output.WriteLine($"  {control.Name}: {control.Describe()} is held.");
-            await _delay(PulseLength).ConfigureAwait(false);
+            await _delay(PulseLength).WaitAsync(stop).ConfigureAwait(false);
         }
         finally
         {
-            joystick.Reset();
+            Release();
         }
 
         output.WriteLine($"  {control.Name}: released.");

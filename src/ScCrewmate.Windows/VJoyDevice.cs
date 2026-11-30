@@ -27,6 +27,10 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
     private volatile string? _failure;
     private readonly TaskCompletionSource _disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    public IReadOnlyCollection<JoystickAxis> Axes => _axes.Keys;
+    public int ButtonCount => _buttonCount;
+    public uint Id => _id;
+
     public string? Failure => _failure;
     /// <summary>Completes when this particular acquisition ends, including disposal.</summary>
     public Task Disconnected => _disconnected.Task;
@@ -34,11 +38,11 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
     /// <param name="deviceId">The vJoy device number, from 1 to 16.</param>
     /// <param name="requiredAxes">Axes that must exist on the device (defaults to <see cref="ControlMap"/> axes).</param>
     /// <param name="requiredButtonCount">Minimum buttons that must exist on the device (defaults to <see cref="ControlMap.ButtonCount"/>).</param>
-    public VJoyDevice(uint deviceId = 1, IReadOnlyList<JoystickAxis>? requiredAxes = null, int? requiredButtonCount = null)
+    public VJoyDevice(uint deviceId, IReadOnlyList<JoystickAxis>? requiredAxes = null, int? requiredButtonCount = null)
         : this(new VJoyInterface(), deviceId, requiredAxes, requiredButtonCount) { }
 
     internal VJoyDevice(IVJoyInterface api, uint deviceId = 1, IReadOnlyList<JoystickAxis>? requiredAxes = null,
-        int? requiredButtonCount = null, bool reconnecting = false)
+        int? requiredButtonCount = null)
     {
         _api = api;
         if (deviceId is < 1 or > 16)
@@ -61,10 +65,8 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
         var status = _api.Status(_id);
         switch (status)
         {
-            case StatusOwned when !reconnecting:
-                break;
             case StatusOwned:
-                throw new InvalidOperationException($"vJoy device {_id} has not released its previous connection yet.");
+                throw new InvalidOperationException($"vJoy device {_id} is already owned by this process.");
             case StatusFree:
                 if (!_api.Acquire(_id))
                 {
@@ -216,7 +218,12 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
 
     private string? TrySendNeutral()
     {
-        try { return _api.WritePosition(_id, _neutral) ? null : "The neutral report was rejected."; }
+        try
+        {
+            // Ownership may change between monitor ticks, including just before shutdown.
+            if (_api.Status(_id) != StatusOwned) return "Skipped the neutral report because ownership was lost.";
+            return _api.WritePosition(_id, _neutral) ? null : "The neutral report was rejected.";
+        }
         catch (Exception error) { return $"Sending the neutral report failed ({error.Message})."; }
     }
 

@@ -132,7 +132,7 @@ public sealed class TurretKeyboardControlsTests
     }
 
     [Fact]
-    public void OpeningChatReleasesHeldKeys()
+    public void LosingGameFocusReleasesHeldKeys()
     {
         Tick(0, EmptyHud with { SelectedContactVisible = true });
         Observe(4_000, 60_000, EmptyHud);

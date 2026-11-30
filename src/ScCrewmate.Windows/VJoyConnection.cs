@@ -7,8 +7,8 @@ public sealed class VJoyConnection : IJoystickOutput, IDisposable
 {
     private readonly IVJoyInterface _api;
     private readonly uint _id;
-    private readonly IReadOnlyList<JoystickAxis> _axes;
-    private readonly int _buttons;
+    private IReadOnlyList<JoystickAxis> _axes;
+    private int _buttons;
     private readonly Lock _sync = new();
     private volatile bool _disposed;
     private volatile VJoyDevice _device;
@@ -19,14 +19,28 @@ public sealed class VJoyConnection : IJoystickOutput, IDisposable
     internal VJoyConnection(IVJoyInterface api, uint id, IReadOnlyList<JoystickAxis> axes, int buttons)
     {
         (_api, _id, _axes, _buttons) = (api, id, axes, buttons);
-        _device = Open(reconnecting: false);
+        _device = Open();
     }
 
     // A binding pulse stays with the device on which its countdown started.
     public VJoyDevice Device => _device;
     public bool Connected => _device.Failure is null && !_disposed;
 
-    private VJoyDevice Open(bool reconnecting) => new(_api, _id, _axes, _buttons, reconnecting);
+    public void SaveMapping(ControlBindings profile, string path, bool debug)
+    {
+        lock (_sync)
+        {
+            var axes = profile.RequiredVJoyAxes();
+            int buttons = profile.RequiredVJoyButtonCount();
+            if (!Connected || axes.Except(_device.Axes).Any() || buttons > _device.ButtonCount)
+                throw new InvalidOperationException($"Check the axes and buttons available on vJoy device {_id}.");
+            profile.SaveOutputs(path, debug);
+            _axes = axes;
+            _buttons = buttons;
+        }
+    }
+
+    private VJoyDevice Open() => new(_api, _id, _axes, _buttons);
 
     // Once a session has failed, its neutral report has already been attempted.
     // Let controllers clear their held-output state without issuing another release.
@@ -71,7 +85,7 @@ public sealed class VJoyConnection : IJoystickOutput, IDisposable
                         lock (_sync)
                         {
                             if (_disposed || stop.IsCancellationRequested) return;
-                            var replacement = Open(reconnecting: true);
+                            var replacement = Open();
                             if (stop.IsCancellationRequested)
                             {
                                 replacement.Dispose();

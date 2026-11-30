@@ -308,14 +308,14 @@ public sealed class TrackingLossScreenshots : IAsyncDisposable
         ResetTracking();
         _pngQueue.Writer.TryComplete();
         _rawQueue?.Writer.TryComplete();
-        await Task.WhenAll(_pngWorkers);
-        await _rawWorker;
-        await _burst.DisposeAsync();
+        await Task.WhenAll(_pngWorkers).ConfigureAwait(false);
+        await _rawWorker.ConfigureAwait(false);
+        await _burst.DisposeAsync().ConfigureAwait(false);
         if (_diagWriter is not null)
         {
             try
             {
-                await _diagWriter.FlushAsync();
+                await _diagWriter.FlushAsync().ConfigureAwait(false);
                 _diagWriter.Dispose();
             }
             catch { }

@@ -1,190 +1,127 @@
 namespace ScCrewmate.Core;
 
-/// <summary>Local game hotkeys and the operator console share one set of switches.</summary>
+/// <summary>Operates walking and the turret from the configured game hotkeys.</summary>
 public sealed class LocalAgentControls
 {
-    public ManualSeatGate Seat { get; } = new();
-    public Feature Fire { get; }
-    public Feature Track { get; }
-    public Feature CycleUnreachable { get; }
-    public Feature Walk { get; }
-    public Feature DumpClip { get; }
-    public FeatureSet Features { get; }
+    private readonly Lock _sync = new();
+    private readonly InputBindings _inputs;
+    private readonly HashSet<int> _cancelKeys;
+    private readonly HashSet<int> _down = [];
+    private readonly TurretGunner _gunner;
+    private readonly ActionOutput _output;
+    private readonly Func<bool> _focused, _keepRunning, _connected;
+    private ActionBinding _walkOutput;
+    private volatile bool _walking, _gunnerEnabled;
+    private bool _stopped, _suspended, _binding;
+    private long _enabledAt;
 
-    /// <summary>Raised when the operator presses the configured diagnostic clip hotkey while the game is focused.</summary>
+    public bool Walking => _walking;
+    public bool GunnerEnabled => _gunnerEnabled;
     public event Action? ClipDumpRequested;
 
-    private readonly ControlBindings _bindings;
-    private readonly ActionOutput _actionOutput;
-    private readonly HashSet<int> _walkCancelKeys;
-    private readonly Func<bool> _focused;
-    private readonly Func<bool> _keepRunning;
-    private readonly ChatTracker? _chat;
-    private readonly Func<bool> _connected;
-    private readonly Action _apply;
-    private readonly Lock _sync = new();
-    private bool _walkKeyDown, _gunnerKeyDown, _dumpClipKeyDown, _walking, _stopped;
-    private bool _suspended;
-    private long _resumedAt;
-
     public LocalAgentControls(IJoystickOutput joystick, TurretGunner gunner, Func<bool> focused,
-        TurretKeyboardControls? keyboardControls = null, Func<bool>? keepRunning = null, ChatTracker? chat = null,
-        ControlBindings? bindings = null, IKeyboardOutput? keyboard = null, Func<bool>? connected = null)
+        Func<bool>? keepRunning = null, ControlBindings? bindings = null, IKeyboardOutput? keyboard = null,
+        Func<bool>? connected = null)
     {
-        _bindings = bindings ?? ControlBindings.Default;
-        _actionOutput = new ActionOutput(joystick, keyboard);
-        _walkCancelKeys = [.. _bindings.Inputs.WalkCancel];
+        bindings ??= ControlBindings.Default;
+        _inputs = bindings.Inputs;
+        _cancelKeys = [.. _inputs.MovementKeys];
+        _walkOutput = bindings.Outputs.WalkForward;
+        _output = new ActionOutput(joystick, keyboard);
+        _gunner = gunner;
         _focused = focused;
         _keepRunning = keepRunning ?? focused;
-        _chat = chat;
         _connected = connected ?? (() => true);
-
-        Fire = new("auto-fire", _bindings.Console.Fire, "Fire while the auto-aim ring is green", requiresTurret: true, implemented: true);
-        Track = new("track", _bindings.Console.Track, "Follow the selected target", requiresTurret: true, implemented: true);
-        CycleUnreachable = new("cycle-unreachable", _bindings.Console.Cycle,
-            $"Cycle hostile ({_bindings.Outputs.TargetHostile.Describe()}) when target is out of turret traverse",
-            requiresTurret: true, implemented: true);
-        var walkKeyLabel = _bindings.Inputs.ToggleWalk is { } wk ? KeyCatalog.FormatVirtualKey(wk) : "unassigned";
-        Walk = new("walk", null, $"Walk forward ({walkKeyLabel})", implemented: true);
-        var clipKeyLabel = _bindings.Inputs.DumpClip is { } ck ? KeyCatalog.FormatVirtualKey(ck) : "disabled";
-        DumpClip = new("dump-clip", null, $"Dump 10s of raw video + detailed logs ({clipKeyLabel})", implemented: true);
-
-        List<Feature> activeFeatures = [Fire, Track, CycleUnreachable, Walk];
-        if (_bindings.Inputs.DumpClip.HasValue)
-            activeFeatures.Add(DumpClip);
-        Features = new FeatureSet(activeFeatures, Seat);
-        _apply = Apply;
-        Features.ActiveChanged += (_, _) => Apply();
-        Seat.Changed += Apply;
-
-        bool WalkChannelAllowed() => _bindings.Outputs.WalkForward.IsKeyboard
-            ? _focused() && _chat?.IsOpenInForeground != true
-            : _keepRunning();
-
-        void Apply()
-        {
-            lock (_sync)
-            {
-                if (Walk.Enabled && (Seat.InTurret || _stopped || !WalkChannelAllowed()))
-                {
-                    Features.SetEnabled(Walk, false);
-                    return;
-                }
-                // Release walking before the gunner takes over (they may share a vJoy axis such as Y).
-                if (_walking && !Walk.Enabled)
-                {
-                    _actionOutput.Set(_bindings.Outputs.WalkForward, false);
-                    _walking = false;
-                }
-                if (keyboardControls is not null)
-                    keyboardControls.CycleUnreachableEnabled = Features.IsActive(CycleUnreachable);
-                gunner.SetModes(Features.IsActive(Track), Features.IsActive(Fire));
-                if (!_walking && Walk.Enabled)
-                {
-                    _actionOutput.Set(_bindings.Outputs.WalkForward, true);
-                    _walking = true;
-                }
-            }
-        }
     }
 
     public void OnKey(KeyEvent key)
     {
-        _chat?.OnKey(key);
-        if (key.IsDown && _walkCancelKeys.Contains(key.VirtualKey))
-        {
-            lock (_sync)
-                if (Walk.Enabled && _focused() && _chat?.IsOpenInForeground != true) Features.SetEnabled(Walk, false);
-            return;
-        }
-
-        bool isWalk = _bindings.Inputs.ToggleWalk is { } wk && key.VirtualKey == wk;
-        bool isGunner = _bindings.Inputs.ToggleGunner is { } gk && key.VirtualKey == gk;
-        bool isDumpClip = _bindings.Inputs.DumpClip is { } ck && key.VirtualKey == ck;
-        if (!isWalk && !isGunner && !isDumpClip) return;
-
-        bool triggerClip = false;
         lock (_sync)
         {
-            ref bool down = ref (isWalk ? ref _walkKeyDown :
-                ref (isGunner ? ref _gunnerKeyDown : ref _dumpClipKeyDown));
-            if (down == key.IsDown) return;
-            down = key.IsDown;
-            if (_stopped || _suspended || !_connected() || !down || key.CapturedAt < _resumedAt || !_focused()) return;
-
-            if (isWalk)
+            if (key.IsDown && _cancelKeys.Contains(key.VirtualKey))
             {
-                if (!Seat.InTurret) Features.Toggle(Walk);
+                EndWalk();
                 return;
             }
+            if (key.VirtualKey != _inputs.ToggleWalk && key.VirtualKey != _inputs.ToggleGunner &&
+                key.VirtualKey != _inputs.DumpClip) return;
+            if (!key.IsDown) { _down.Remove(key.VirtualKey); return; }
+            if (!_down.Add(key.VirtualKey) || _stopped || _suspended || _binding ||
+                key.CapturedAt < _enabledAt || !_connected() || !_focused()) return;
 
-            if (isDumpClip)
+            if (key.VirtualKey == _inputs.ToggleWalk)
             {
-                Features.SetEnabled(DumpClip, true);
-                triggerClip = true;
+                if (_walking) EndWalk();
+                else if (!_gunnerEnabled && WalkAllowed())
+                {
+                    _output.Set(_walkOutput, true);
+                    _walking = true;
+                }
             }
-            else
+            else if (key.VirtualKey == _inputs.ToggleGunner)
             {
-                bool enableGunner = !(Features.IsActive(Track) || Features.IsActive(Fire));
-                if (!enableGunner) Seat.Set(false);
-                Features.SetEnabled(Track, enableGunner);
-                Features.SetEnabled(Fire, enableGunner);
-                Features.SetEnabled(CycleUnreachable, enableGunner);
-                if (enableGunner) Seat.Set(true);
+                EndWalk();
+                bool enable = !_gunnerEnabled;
+                _gunner.SetModes(enable, enable);
+                _gunnerEnabled = enable;
             }
+            else ClipDumpRequested?.Invoke();
         }
-        if (triggerClip) ClipDumpRequested?.Invoke();
+    }
+
+    private bool WalkAllowed() => _walkOutput.IsKeyboard ? _focused() : _keepRunning();
+    private void EndWalk()
+    {
+        if (!_walking) return;
+        try { _output.Set(_walkOutput, false); }
+        finally { _walking = false; }
     }
 
     public void Tick()
     {
-        lock (_sync)
-        {
-            bool walkAllowed = _bindings.Outputs.WalkForward.IsKeyboard
-                ? _focused() && _chat?.IsOpenInForeground != true
-                : _keepRunning();
-            if (Walk.Enabled && !walkAllowed) Features.SetEnabled(Walk, false);
-        }
+        lock (_sync) { if (_walking && !WalkAllowed()) EndWalk(); }
     }
 
-    public void Stop()
+    public void Disarm()
     {
         lock (_sync)
         {
-            _stopped = true;
-            Features.DisableAll();
+            _enabledAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            _gunnerEnabled = false;
+            try { EndWalk(); }
+            finally { _gunner.SetModes(false, false); }
         }
     }
 
-    public void Suspend()
+    public void SetBindingMode(bool binding)
     {
         lock (_sync)
         {
-            _suspended = true;
-            Features.DisableAll();
-            Seat.Set(false);
-            foreach (var feature in Features.Features) Features.SetStatus(feature, null);
-            // A failed release can leave a held output cached after its feature was switched off.
-            _apply();
+            if (_binding == binding) return;
+            _binding = binding;
+            Disarm();
         }
     }
 
+    public void ChangeOutputs(OutputBindings outputs, Action? save = null)
+    {
+        lock (_sync)
+        {
+            Disarm();
+            save?.Invoke();
+            _gunner.ChangeOutputs(outputs);
+            _walkOutput = outputs.WalkForward;
+        }
+    }
+
+    public void Stop() { lock (_sync) { _stopped = true; Disarm(); } }
+    public void Suspend() { lock (_sync) { _suspended = true; Disarm(); } }
     public void Resume()
     {
         lock (_sync)
         {
-            _resumedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            _enabledAt = System.Diagnostics.Stopwatch.GetTimestamp();
             _suspended = false;
-        }
-    }
-
-    public bool HandleConsoleKey(FeatureConsole console, char key, long pressedAt)
-    {
-        lock (_sync)
-        {
-            if (_suspended || _stopped || !_connected() || pressedAt < _resumedAt)
-                return char.ToUpperInvariant(key) != char.ToUpperInvariant(_bindings.Console.Quit);
-            return console.HandleKey(key);
         }
     }
 }

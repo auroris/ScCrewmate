@@ -207,7 +207,7 @@ public sealed class UnreachableTargetTests
     }
 
     [Fact]
-    public void DisablingFeatureOrOpeningChatSuppressesUnreachableCycling()
+    public void LosingFocusSuppressesKeyboardTargetCycling()
     {
         var stuck = BaseSight with
         {
@@ -218,12 +218,6 @@ public sealed class UnreachableTargetTests
             SelectedContactVisible = true,
         };
 
-        _keys.CycleUnreachableEnabled = false;
-        for (int ms = 0; ms <= 3_000; ms += 100)
-            Tick(ms, stuck, y: -0.9);
-        Assert.Empty(_keyboard.Events);
-
-        _keys.CycleUnreachableEnabled = true;
         _acceptsKeys = false;
         for (int ms = 3_100; ms <= 5_000; ms += 100)
             Tick(ms, stuck, y: -0.9);
@@ -267,35 +261,6 @@ public sealed class UnreachableTargetTests
         var resumedSample = gunner.Update();
         Assert.Equal(0.7, resumedSample.StickX, precision: 3);
         Assert.Equal(SteeringState.Tracking, resumedSample.Steering);
-    }
-
-    [Fact]
-    public void LocalAgentControlsTogglesCycleUnreachableWithLeftArrowAndIndependently()
-    {
-        var stick = new FakeJoystick();
-        var gunner = new TurretGunner(stick, () => BaseSight, () => true, keyboardControls: _keys);
-        var local = new LocalAgentControls(stick, gunner, () => true, _keys);
-
-        Assert.False(local.Features.IsActive(local.CycleUnreachable));
-
-        // Left Arrow enables Track, Fire, and CycleUnreachable together.
-        local.OnKey(new(VirtualKeys.Left, true));
-        local.OnKey(new(VirtualKeys.Left, false));
-        Assert.True(local.Features.IsActive(local.CycleUnreachable));
-        Assert.True(_keys.CycleUnreachableEnabled);
-
-        // Operator can disable CycleUnreachable independently while staying in turret.
-        local.Features.Toggle(local.CycleUnreachable);
-        Assert.False(local.Features.IsActive(local.CycleUnreachable));
-        Assert.False(_keys.CycleUnreachableEnabled);
-        Assert.True(local.Features.IsActive(local.Track));
-
-        // Second Left Arrow turns everything off cleanly.
-        local.OnKey(new(VirtualKeys.Left, true));
-        local.OnKey(new(VirtualKeys.Left, false));
-        Assert.False(local.Features.IsActive(local.Track));
-        Assert.False(local.Features.IsActive(local.CycleUnreachable));
-        Assert.False(_keys.CycleUnreachableEnabled);
     }
 
     private sealed class Clock : TimeProvider

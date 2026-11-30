@@ -69,16 +69,23 @@ public class JoystickTests
         Assert.Equal(["X=1", "reset"], joystick.Events);
     }
 
-    [Fact]
-    public void BindingHelperListsEveryControl()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(6)]
+    public async Task CancellingAPulseReleasesOnlyIfHeldAndCannotResetNewOutput(int cancelDuringDelay)
     {
-        var output = new StringWriter();
-
-        new BindingHelper(new FakeJoystick(), output).List();
-
-        var lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
-        Assert.Equal(ControlMap.All.Count, lines.Length);
-        Assert.Contains("[2] Turret yaw (left / right)", lines[1]);
-        Assert.EndsWith("X axis", lines[1]);
+        using var stop = new CancellationTokenSource();
+        var stick = new FakeJoystick();
+        var wait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int delays = 0;
+        var helper = new BindingHelper(stick, TextWriter.Null,
+            _ => ++delays == cancelDuringDelay ? wait.Task : Task.CompletedTask);
+        var pulse = helper.PulseAsync(ControlMap.Fire, stop.Token);
+        stop.Cancel();
+        helper.Release();
+        stick.SetAxis(JoystickAxis.X, 1);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pulse);
+        Assert.Equal(cancelDuringDelay == 1 ? ["X=1"] : new[] { "button 1 down", "reset", "X=1" }, stick.Events);
+        wait.SetResult();
     }
 }
