@@ -37,6 +37,4 @@ dotnet build ScCrewmate.slnx
 dotnet test ScCrewmate.slnx --filter "Category!=Fixtures"
 ```
 
-For diagnostic recordings, use `crewmate-debug.exe`. [Turret tracking and diagnostics](docs/turret.md)
-
 SC Crewmate is unaffiliated with Cloud Imperium Games. The code uses the [MIT license](LICENSE). The bundled HUD model uses [AGPL-3.0](src/ScCrewmate.Agent/models/LICENSE-AGPL-3.0.txt).
