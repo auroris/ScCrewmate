@@ -46,6 +46,8 @@ public partial class OperatorWindow : Window
         AddMapping("Walk forward", _walk);
         AddMapping("Target / cycle hostile", _target);
         AddMapping("Recenter turret", _recenter);
+        Choices(DelayPicker, Enum.GetValues<BindingDelay>().Select(delay =>
+            new Choice<BindingDelay>(delay, $"{(int)delay} seconds")), BindingDelay.None);
         Pages.SelectedIndex = (int)(startBinding ? OperatorPage.Binding : OperatorPage.Hotkeys);
         Refresh();
         Notice.Text = $"Connected to vJoy device #{connection.Device.Id}.";
@@ -125,7 +127,7 @@ public partial class OperatorWindow : Window
         bool connected = _connection.Connected;
         SaveButton.IsEnabled = connected;
         MappingRows.IsEnabled = connected;
-        AxisRows.IsEnabled = ButtonBank.IsEnabled = connected && _pulse is null;
+        DelayPicker.IsEnabled = AxisRows.IsEnabled = ButtonBank.IsEnabled = connected && _pulse is null;
         CancelButton.Visibility = _pulse is not null ? Visibility.Visible : Visibility.Collapsed;
         DeviceLight.Fill = connected ? (Brush)FindResource("Accent") : Brushes.DarkOrange;
         Activity.Text = _activity();
@@ -238,8 +240,10 @@ public partial class OperatorWindow : Window
         using var cancellation = new CancellationTokenSource();
         _pulse = cancellation;
         var device = _connection.Device;
+        var startDelay = (BindingDelay)DelayPicker.SelectedValue;
         var helper = new BindingHelper(device, new StatusWriter(message =>
-            Dispatcher.InvokeAsync(() => { if (_pulse == cancellation) PulseMessage.Text = message.Trim(); })));
+            Dispatcher.InvokeAsync(() => { if (_pulse == cancellation) PulseMessage.Text = message.Trim(); })),
+            startDelay: startDelay);
         _helper = helper;
         Refresh();
         try

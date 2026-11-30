@@ -102,8 +102,14 @@
                         </DockPanel>
                     </StackPanel>
                     <StackPanel x:Name="Binding" Visibility="Collapsed">
-                        <TextBlock Text="Bind in Star Citizen" Style="{StaticResource Heading}"/>
-                        <TextBlock Text="Click a control, then select the binding in Star Citizen within five seconds. The control moves for one second." Style="{StaticResource Intro}"/>
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock x:Name="DelayLabel" Text="Input delay" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <ComboBox x:Name="DelayPicker" Width="105" AutomationProperties.LabeledBy="{Binding ElementName=DelayLabel}"/>
+                            </StackPanel>
+                            <TextBlock Text="Bind in Star Citizen" Style="{StaticResource Heading}"/>
+                        </DockPanel>
+                        <TextBlock Text="Click a control to send a one-second pulse. Choose a delay if you need time to select the binding in Star Citizen." Style="{StaticResource Intro}"/>
                         <Border Style="{StaticResource Panel}" Padding="16">
                             <Grid>
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="1.1*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>

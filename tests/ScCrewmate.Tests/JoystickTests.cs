@@ -39,24 +39,29 @@ public class JoystickTests
         Assert.Equal(expected, JoystickMath.ToRaw(value, 0, 32768));
     }
 
-    [Fact]
-    public async Task BindingHelperHoldsAButtonThenResets()
+    [Theory]
+    [InlineData(BindingDelay.None, 0)]
+    [InlineData(BindingDelay.ThreeSeconds, 3)]
+    [InlineData(BindingDelay.FiveSeconds, 5)]
+    public async Task BindingHelperWaitsForTheSelectedDelayThenHoldsForOneSecond(BindingDelay startDelay, int seconds)
     {
         var joystick = new FakeJoystick();
         var output = new StringWriter();
-        var waits = new List<TimeSpan>();
+        TimeSpan beforePress = TimeSpan.Zero, held = TimeSpan.Zero;
         var helper = new BindingHelper(joystick, output, wait =>
         {
-            waits.Add(wait);
+            if (joystick.Events.Count == 0) beforePress += wait;
+            else held += wait;
             return Task.CompletedTask;
-        });
+        }, startDelay);
 
         await helper.PulseAsync(ControlMap.Fire);
 
         Assert.Equal(["button 1 down", "reset"], joystick.Events);
-        Assert.Equal(6, waits.Count);
-        Assert.Equal(BindingHelper.PulseLength, waits[^1]);
-        Assert.Contains("moving in 5...", output.ToString());
+        Assert.Equal(TimeSpan.FromSeconds(seconds), beforePress);
+        Assert.Equal(TimeSpan.FromSeconds(1), held);
+        var countdown = output.ToString().Split(Environment.NewLine).Where(line => line.Contains("moving in"));
+        Assert.Equal(Enumerable.Range(1, seconds).Reverse().Select(n => $"  {ControlMap.Fire.Name}: moving in {n}..."), countdown);
     }
 
     [Fact]
@@ -79,7 +84,7 @@ public class JoystickTests
         var wait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int delays = 0;
         var helper = new BindingHelper(stick, TextWriter.Null,
-            _ => ++delays == cancelDuringDelay ? wait.Task : Task.CompletedTask);
+            _ => ++delays == cancelDuringDelay ? wait.Task : Task.CompletedTask, BindingDelay.FiveSeconds);
         var pulse = helper.PulseAsync(ControlMap.Fire, stop.Token);
         stop.Cancel();
         helper.Release();

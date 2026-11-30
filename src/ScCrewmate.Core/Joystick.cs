@@ -69,13 +69,13 @@ public static class JoystickMath
     }
 }
 
-/// <summary>
-/// Operates one control at a time so the game's keybinding screen can capture it. Select a
-/// binding in the game during the countdown; the control then moves and the game records it.
-/// </summary>
-public sealed class BindingHelper(IJoystickOutput joystick, TextWriter output, Func<TimeSpan, Task>? delay = null)
+/// <summary>Seconds to wait before sending a binding pulse.</summary>
+public enum BindingDelay { None = 0, ThreeSeconds = 3, FiveSeconds = 5 }
+
+/// <summary>Pulses a control so the game's keybinding screen can capture it.</summary>
+public sealed class BindingHelper(IJoystickOutput joystick, TextWriter output, Func<TimeSpan, Task>? delay = null,
+    BindingDelay startDelay = BindingDelay.None)
 {
-    public static readonly TimeSpan Countdown = TimeSpan.FromSeconds(5);
     public static readonly TimeSpan PulseLength = TimeSpan.FromSeconds(1);
 
     private readonly Func<TimeSpan, Task> _delay = delay ?? Task.Delay;
@@ -97,7 +97,7 @@ public sealed class BindingHelper(IJoystickOutput joystick, TextWriter output, F
 
     public async Task PulseAsync(GameControl control, CancellationToken stop = default)
     {
-        for (var seconds = (int)Countdown.TotalSeconds; seconds > 0; seconds--)
+        for (int seconds = (int)startDelay; seconds > 0; seconds--)
         {
             stop.ThrowIfCancellationRequested();
             output.WriteLine($"  {control.Name}: moving in {seconds}...");

@@ -79,7 +79,26 @@ public sealed class OperatorWindowTests
             var names = axes.Children.Cast<DockPanel>().Select(r => r.Children.OfType<StackPanel>().First())
                 .SelectMany(p => p.Children.OfType<Button>()).Select(AutomationProperties.GetName);
             Assert.Equal(new[] { "X", "Y", "Z", "Rx", "Ry", "Rz", "Sl0", "Sl1" }.SelectMany(a => new[] { a + " −", a + " +" }), names);
-            ((Button)buttons.Children[7]).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            var delay = (ComboBox)window.FindName("DelayPicker");
+            Assert.Equal(BindingDelay.None, delay.SelectedValue);
+            Assert.Equal(3, delay.Items.Count);
+            var pulseButton = (Button)buttons.Children[7];
+            var cancel = (Button)window.FindName("CancelButton");
+            pulseButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            Assert.Equal("button 8 True", api.Calls.Last());
+            cancel.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            Assert.Equal("neutral", api.Calls.Last());
+            foreach (var selection in new[] { BindingDelay.ThreeSeconds, BindingDelay.FiveSeconds })
+            {
+                delay.SelectedValue = selection;
+                Assert.Equal(selection, delay.SelectedValue);
+                int callsBeforePulse = api.Calls.Count;
+                pulseButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                Assert.False(delay.IsEnabled);
+                cancel.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                Assert.Equal(callsBeforePulse, api.Calls.Count);
+            }
+            pulseButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             Assert.False(buttons.IsEnabled);
             pages.SelectedIndex = 0;
             local.OnKey(new(VirtualKeys.Up, true));

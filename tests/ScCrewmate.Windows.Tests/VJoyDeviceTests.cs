@@ -324,7 +324,7 @@ public sealed class VJoyDeviceTests
         local.OnKey(new(VirtualKeys.Up, true));
         Assert.True(local.Walking);
         var countdown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var helper = new BindingHelper(connection.Device, TextWriter.Null, _ => countdown.Task);
+        var helper = new BindingHelper(connection.Device, TextWriter.Null, _ => countdown.Task, BindingDelay.ThreeSeconds);
         var pendingPulse = helper.PulseAsync(ControlMap.Fire);
 
         api.AcceptGameplay = false;
