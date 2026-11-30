@@ -39,4 +39,4 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
 
       - name: Run unit tests
-        run: dotnet test tests/ScCrewmate.Tests/ScCrewmate.Tests.csproj -c Release --no-build --filter "Category!=Fixtures"
+        run: dotnet test ScCrewmate.slnx -c Release --no-build --filter "Category!=Fixtures"

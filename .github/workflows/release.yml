@@ -64,7 +64,7 @@ jobs:
 
       - name: Run unit tests
         if: inputs.test
-        run: dotnet test tests/ScCrewmate.Tests/ScCrewmate.Tests.csproj -c Release --filter "Category!=Fixtures"
+        run: dotnet test ScCrewmate.slnx -c Release --filter "Category!=Fixtures"
 
       - name: Publish Release and Debug executables side by side
         shell: pwsh

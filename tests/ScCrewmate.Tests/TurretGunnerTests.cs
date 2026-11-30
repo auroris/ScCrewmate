@@ -96,6 +96,11 @@ public class TurretGunnerTests
         Assert.Throws<InvalidOperationException>(() => gunner.Update());
         Assert.Equal(["X=1", "button 1 down", "button 1 up", "X=0"], _joystick.Events);
         Assert.False(gunner.Status.Firing);
+
+        fail = false;
+        gunner.Update();
+        Assert.True(gunner.Status.Firing);
+        Assert.Equal(["X=1", "button 1 down"], _joystick.Events.TakeLast(2));
     }
 
     [Fact]

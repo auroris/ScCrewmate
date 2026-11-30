@@ -80,18 +80,13 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
     /// <summary>
     /// Runs the console on the process's standard streams until the user quits. Piped input
     /// is read one character per key, and the end of the input quits. Cancelling
-    /// <paramref name="stop"/> quits an interactive console within one poll.
+    /// <paramref name="stop"/> also quits while the console is waiting for input.
     /// </summary>
     public void RunOnSystemConsole(CancellationToken stop = default)
     {
         if (Console.IsInputRedirected)
         {
-            do
-            {
-                Render();
-            }
-            while (HandleKey(ReadPipedKey()));
-
+            RunOnPipedInput(Console.In, stop);
             return;
         }
 
@@ -127,15 +122,26 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
         }
     }
 
-    private char ReadPipedKey()
+    internal void RunOnPipedInput(TextReader input, CancellationToken stop)
     {
-        int next;
-        do
+        try
         {
-            next = Console.Read();
+            while (!stop.IsCancellationRequested)
+            {
+                Render();
+                // An open pipe can block a synchronous read. Only read on the worker so
+                // a key delivered after cancellation cannot toggle a feature.
+                int key = Task.Run(ReadKey, stop).WaitAsync(stop).GetAwaiter().GetResult();
+                if (stop.IsCancellationRequested || !HandleKey(key < 0 ? _keys.Quit : (char)key)) return;
+            }
         }
-        while (next is '\r' or '\n' or ' ');
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
 
-        return next < 0 ? _keys.Quit : (char)next;
+        int ReadKey()
+        {
+            int key;
+            do { key = input.Read(); } while (!stop.IsCancellationRequested && key is '\r' or '\n' or ' ');
+            return key;
+        }
     }
 }

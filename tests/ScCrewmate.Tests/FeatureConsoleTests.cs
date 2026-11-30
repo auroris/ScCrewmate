@@ -72,6 +72,33 @@ public class FeatureConsoleTests
     }
 
     [Fact]
+    public async Task CancellationQuitsWithTheInputPipeStillOpen()
+    {
+        using var stop = new CancellationTokenSource();
+        using var pipe = new BlockingInput();
+        var console = Task.Run(() => _console.RunOnPipedInput(pipe, stop.Token));
+        try
+        {
+            await pipe.Reading.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            stop.Cancel();
+            await console.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally { pipe.Key.SetResult('2'); }
+        Assert.False(_features.IsActive("position"));
+    }
+
+    private sealed class BlockingInput : TextReader
+    {
+        public TaskCompletionSource Reading { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<int> Key { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override int Read()
+        {
+            Reading.SetResult();
+            return Key.Task.GetAwaiter().GetResult();
+        }
+    }
+
+    [Fact]
     public void RenderMarksPlannedFeaturesAndUnassignedKeys()
     {
         _console.HandleKey('x');
