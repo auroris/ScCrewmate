@@ -5,7 +5,11 @@ namespace ScCrewmate.Core;
 /// <param name="IsDown">True for a press, false for a release.</param>
 /// <param name="IsInjected">True when software produced the event, including input forwarded by Moonlight.</param>
 /// <param name="AltDown">True when an Alt key was held.</param>
-public readonly record struct KeyEvent(int VirtualKey, bool IsDown, bool IsInjected = false, bool AltDown = false);
+public readonly record struct KeyEvent(int VirtualKey, bool IsDown, bool IsInjected = false, bool AltDown = false)
+{
+    // Recorded before the keyboard hook queues the event for dispatch.
+    public long CapturedAt { get; } = System.Diagnostics.Stopwatch.GetTimestamp();
+}
 
 /// <summary>Windows virtual-key codes for the keys SC Crewmate listens for.</summary>
 public static class VirtualKeys

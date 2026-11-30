@@ -9,10 +9,20 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
     private readonly ConsoleBindings _keys = bindings ?? new();
 
     private string? _notice;
+    private volatile string? _connectionStatus;
+    private int _redraw = 1;
+
+    public void ShowConnectionStatus(string status)
+    {
+        _connectionStatus = status;
+        Interlocked.Exchange(ref _redraw, 1);
+        if (Console.IsInputRedirected) output.WriteLine(status);
+    }
 
     public void Render()
     {
         output.WriteLine(title);
+        if (_connectionStatus is { } statusLine) output.WriteLine(statusLine);
         output.WriteLine();
 
         var width = Math.Max(features.Features.Max(f => f.Name.Length), "In turret (manual switch)".Length);
@@ -82,22 +92,22 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
     /// is read one character per key, and the end of the input quits. Cancelling
     /// <paramref name="stop"/> also quits while the console is waiting for input.
     /// </summary>
-    public void RunOnSystemConsole(CancellationToken stop = default)
+    public void RunOnSystemConsole(CancellationToken stop = default, Func<ConsoleKeyInfo, bool>? handleKey = null)
     {
+        handleKey ??= key => HandleKey(key.KeyChar);
         if (Console.IsInputRedirected)
         {
-            RunOnPipedInput(Console.In, stop);
+            RunOnPipedInput(Console.In, stop, key => handleKey(new ConsoleKeyInfo(key, 0, false, false, false)));
             return;
         }
 
         // Features change their status from other threads, so redraw when one does.
-        var redraw = 1;
-        features.StatusChanged += () => Interlocked.Exchange(ref redraw, 1);
-        features.ActiveChanged += (_, _) => Interlocked.Exchange(ref redraw, 1);
+        features.StatusChanged += () => Interlocked.Exchange(ref _redraw, 1);
+        features.ActiveChanged += (_, _) => Interlocked.Exchange(ref _redraw, 1);
 
         while (!stop.IsCancellationRequested)
         {
-            if (Interlocked.Exchange(ref redraw, 0) == 1)
+            if (Interlocked.Exchange(ref _redraw, 0) == 1)
             {
                 if (!Console.IsOutputRedirected)
                 {
@@ -113,17 +123,18 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
                 continue;
             }
 
-            if (!HandleKey(Console.ReadKey(intercept: true).KeyChar))
+            if (!handleKey(Console.ReadKey(intercept: true)))
             {
                 return;
             }
 
-            Interlocked.Exchange(ref redraw, 1);
+            Interlocked.Exchange(ref _redraw, 1);
         }
     }
 
-    internal void RunOnPipedInput(TextReader input, CancellationToken stop)
+    internal void RunOnPipedInput(TextReader input, CancellationToken stop, Func<char, bool>? handleKey = null)
     {
+        handleKey ??= HandleKey;
         try
         {
             while (!stop.IsCancellationRequested)
@@ -132,7 +143,7 @@ public sealed class FeatureConsole(string title, FeatureSet features, TextWriter
                 // An open pipe can block a synchronous read. Only read on the worker so
                 // a key delivered after cancellation cannot toggle a feature.
                 int key = Task.Run(ReadKey, stop).WaitAsync(stop).GetAwaiter().GetResult();
-                if (stop.IsCancellationRequested || !HandleKey(key < 0 ? _keys.Quit : (char)key)) return;
+                if (stop.IsCancellationRequested || !handleKey(key < 0 ? _keys.Quit : (char)key)) return;
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }

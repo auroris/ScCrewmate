@@ -20,12 +20,16 @@ public sealed class LocalAgentControls
     private readonly Func<bool> _focused;
     private readonly Func<bool> _keepRunning;
     private readonly ChatTracker? _chat;
+    private readonly Func<bool> _connected;
+    private readonly Action _apply;
     private readonly Lock _sync = new();
     private bool _walkKeyDown, _gunnerKeyDown, _dumpClipKeyDown, _walking, _stopped;
+    private bool _suspended;
+    private long _resumedAt;
 
     public LocalAgentControls(IJoystickOutput joystick, TurretGunner gunner, Func<bool> focused,
         TurretKeyboardControls? keyboardControls = null, Func<bool>? keepRunning = null, ChatTracker? chat = null,
-        ControlBindings? bindings = null, IKeyboardOutput? keyboard = null)
+        ControlBindings? bindings = null, IKeyboardOutput? keyboard = null, Func<bool>? connected = null)
     {
         _bindings = bindings ?? ControlBindings.Default;
         _actionOutput = new ActionOutput(joystick, keyboard);
@@ -33,6 +37,7 @@ public sealed class LocalAgentControls
         _focused = focused;
         _keepRunning = keepRunning ?? focused;
         _chat = chat;
+        _connected = connected ?? (() => true);
 
         Fire = new("auto-fire", _bindings.Console.Fire, "Fire while the auto-aim ring is green", requiresTurret: true, implemented: true);
         Track = new("track", _bindings.Console.Track, "Follow the selected target", requiresTurret: true, implemented: true);
@@ -48,6 +53,7 @@ public sealed class LocalAgentControls
         if (_bindings.Inputs.DumpClip.HasValue)
             activeFeatures.Add(DumpClip);
         Features = new FeatureSet(activeFeatures, Seat);
+        _apply = Apply;
         Features.ActiveChanged += (_, _) => Apply();
         Seat.Changed += Apply;
 
@@ -104,7 +110,7 @@ public sealed class LocalAgentControls
                 ref (isGunner ? ref _gunnerKeyDown : ref _dumpClipKeyDown));
             if (down == key.IsDown) return;
             down = key.IsDown;
-            if (_stopped || !down || !_focused()) return;
+            if (_stopped || _suspended || !_connected() || !down || key.CapturedAt < _resumedAt || !_focused()) return;
 
             if (isWalk)
             {
@@ -147,6 +153,38 @@ public sealed class LocalAgentControls
         {
             _stopped = true;
             Features.DisableAll();
+        }
+    }
+
+    public void Suspend()
+    {
+        lock (_sync)
+        {
+            _suspended = true;
+            Features.DisableAll();
+            Seat.Set(false);
+            foreach (var feature in Features.Features) Features.SetStatus(feature, null);
+            // A failed release can leave a held output cached after its feature was switched off.
+            _apply();
+        }
+    }
+
+    public void Resume()
+    {
+        lock (_sync)
+        {
+            _resumedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            _suspended = false;
+        }
+    }
+
+    public bool HandleConsoleKey(FeatureConsole console, char key, long pressedAt)
+    {
+        lock (_sync)
+        {
+            if (_suspended || _stopped || !_connected() || pressedAt < _resumedAt)
+                return char.ToUpperInvariant(key) != char.ToUpperInvariant(_bindings.Console.Quit);
+            return console.HandleKey(key);
         }
     }
 }

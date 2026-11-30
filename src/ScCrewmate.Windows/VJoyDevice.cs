@@ -25,8 +25,11 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
     private readonly Lock _sync = new();
     private bool _released;
     private volatile string? _failure;
+    private readonly TaskCompletionSource _disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public string? Failure => _failure;
+    /// <summary>Completes when this particular acquisition ends, including disposal.</summary>
+    public Task Disconnected => _disconnected.Task;
 
     /// <param name="deviceId">The vJoy device number, from 1 to 16.</param>
     /// <param name="requiredAxes">Axes that must exist on the device (defaults to <see cref="ControlMap"/> axes).</param>
@@ -35,7 +38,7 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
         : this(new VJoyInterface(), deviceId, requiredAxes, requiredButtonCount) { }
 
     internal VJoyDevice(IVJoyInterface api, uint deviceId = 1, IReadOnlyList<JoystickAxis>? requiredAxes = null,
-        int? requiredButtonCount = null)
+        int? requiredButtonCount = null, bool reconnecting = false)
     {
         _api = api;
         if (deviceId is < 1 or > 16)
@@ -58,8 +61,10 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
         var status = _api.Status(_id);
         switch (status)
         {
-            case StatusOwned:
+            case StatusOwned when !reconnecting:
                 break;
+            case StatusOwned:
+                throw new InvalidOperationException($"vJoy device {_id} has not released its previous connection yet.");
             case StatusFree:
                 if (!_api.Acquire(_id))
                 {
@@ -174,9 +179,39 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
 
     private VJoyOutputException CloseWithFailure(string details, Exception? cause = null)
     {
-        _failure = $"vJoy device {_id} {details} Restart SC Crewmate to resume.";
-        Relinquish();
+        _failure = $"vJoy device {_id} {details}";
+        try { Relinquish(); }
+        finally { _disconnected.TrySetResult(); }
         return new VJoyOutputException(_failure, cause);
+    }
+
+    internal async Task WaitForDisconnectAsync(TimeSpan ownershipInterval, CancellationToken stop)
+    {
+        using var timer = new PeriodicTimer(ownershipInterval);
+        // The signal fires after relinquish finishes. The native interface then belongs
+        // exclusively to the next acquisition, even if cleanup took longer than a poll.
+        while (!Disconnected.IsCompleted)
+        {
+            var tick = timer.WaitForNextTickAsync(stop).AsTask();
+            if (await Task.WhenAny(Disconnected, tick).ConfigureAwait(false) == Disconnected) return;
+            if (await tick.ConfigureAwait(false)) CheckOwnership();
+        }
+    }
+
+    // A held axis or trigger may go several seconds without another write.
+    private void CheckOwnership()
+    {
+        lock (_sync)
+        {
+            if (_released) return;
+            try { if (_api.Status(_id) == StatusOwned) return; }
+            catch (Exception error)
+            {
+                CloseWithFailure($"could not confirm device ownership ({error.Message}).", error);
+                return;
+            }
+            CloseWithFailure("is no longer available to SC Crewmate.");
+        }
     }
 
     private string? TrySendNeutral()
@@ -204,7 +239,11 @@ public sealed class VJoyDevice : IJoystickOutput, IDisposable
         {
             if (_released) return;
             try { SendNeutral(); }
-            finally { Relinquish(); }
+            finally
+            {
+                Relinquish();
+                _disconnected.TrySetResult();
+            }
         }
     }
 

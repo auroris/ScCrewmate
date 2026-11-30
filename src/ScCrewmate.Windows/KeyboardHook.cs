@@ -27,6 +27,7 @@ public sealed class KeyboardHook : IDisposable
     private readonly HookProc? _mouseCallback;
     private readonly Lock _activityLock = new();
     private readonly HashSet<int> _held = [];
+    private readonly Dictionary<int, long> _lastPress = [];
     private bool _hadInput;
     private uint _threadId;
     private int _startError;
@@ -67,9 +68,16 @@ public sealed class KeyboardHook : IDisposable
         lock (_activityLock)
         {
             _hadInput = true;
-            if (down) _held.Add(key);
-            else _held.Remove(key);
+            if (!down) _held.Remove(key);
+            else if (_held.Add(key)) _lastPress[key] = System.Diagnostics.Stopwatch.GetTimestamp();
         }
+    }
+
+    // Console.ReadKey returns repeats as ordinary keys. Associate each one with
+    // the original press so holding a console shortcut cannot rearm on reconnect.
+    public long LastPress(ConsoleKey key)
+    {
+        lock (_activityLock) return _lastPress.GetValueOrDefault((int)key, long.MaxValue);
     }
 
     // Windows calls the hook on the thread that installed it, and that thread must pump

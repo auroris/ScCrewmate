@@ -154,10 +154,10 @@ if (!bindMode && detectionMode != HudDetectionMode.RulesOnly)
 }
 using var neuralDetectorLifetime = neuralDetector;
 
-VJoyDevice joystick;
+VJoyConnection joystick;
 try
 {
-    joystick = new VJoyDevice(
+    joystick = new VJoyConnection(
         (uint)options.Get("vjoy-device", 1),
         controls.RequiredVJoyAxes(),
         controls.RequiredVJoyButtonCount());
@@ -182,8 +182,7 @@ async Task RunControlsAsync()
 {
     if (bindMode)
     {
-        var helper = new BindingHelper(joystick, Console.Out, controls: controls.VJoyControlsForBindingHelper());
-        await RunBindingHelperAsync(helper);
+        await RunBindingHelperAsync(joystick, controls.VJoyControlsForBindingHelper());
         return;
     }
 
@@ -209,7 +208,7 @@ async Task RunControlsAsync()
     var chat = new ChatTracker(foreground, gameWindow, acceptInjectedKeys: true,
         controls.Inputs.ChatToggle, controls.Inputs.ChatClose);
     var keyboard = new SendInputKeyboard();
-    bool KeyboardOutputAllowed() => GameFocused() && !chat.IsOpenInForeground;
+    bool KeyboardOutputAllowed() => joystick.Connected && GameFocused() && !chat.IsOpenInForeground;
     // Keyboard outputs require game focus and closed chat; vJoy outputs work whenever Star Citizen is visible.
     var turretKeys = new TurretKeyboardControls(
         keyboard,
@@ -236,7 +235,8 @@ async Task RunControlsAsync()
         keepRunning: GameWindowOpen,
         chat: chat,
         bindings: controls,
-        keyboard: keyboard);
+        keyboard: keyboard,
+        connected: () => joystick.Connected);
 
     var title = BuildBanner(controls, detectorSummary, targetColor, controlsFilePath);
 #if DEBUG
@@ -268,8 +268,7 @@ async Task RunControlsAsync()
     hook.HandlerFailed += OnLocalError;
     void OnLocalError(Exception error)
     {
-        if (joystick.Failure is not null) shutdown.Cancel();
-        else Console.Error.WriteLine($"Local controls: {error.Message}");
+        if (error is not VJoyOutputException) Console.Error.WriteLine($"Local controls: {error.Message}");
     }
 
     // Ctrl+C and Ctrl+Break: release everything now, then quit through the normal path so logs flush.
@@ -292,10 +291,16 @@ async Task RunControlsAsync()
         try { local.Stop(); } catch (Exception) { }
     };
 
+    var console = new FeatureConsole(title, local.Features, Console.Out, local.Seat, controls.Console);
+    var monitoring = MonitorAsync();
     var polling = Task.Run(() => ReadTurretAsync(gunner, screenshots, shutdown.Token));
     try
     {
-        new FeatureConsole(title, local.Features, Console.Out, local.Seat, controls.Console).RunOnSystemConsole(shutdown.Token);
+        console.RunOnSystemConsole(shutdown.Token, key =>
+        {
+            try { return local.HandleConsoleKey(console, key.KeyChar, hook.LastPress(key.Key)); }
+            catch (VJoyOutputException) { return char.ToUpperInvariant(key.KeyChar) != char.ToUpperInvariant(controls.Console.Quit); }
+        });
     }
     finally
     {
@@ -306,15 +311,27 @@ async Task RunControlsAsync()
         try { local.Stop(); }
         finally
         {
-            try { await polling; }
+            try { await Task.WhenAll(polling, monitoring); }
             finally
             {
-                if (joystick.Failure is not null) ReleaseOutputsNow();
+                if (!joystick.Connected) ReleaseOutputsNow();
                 pollingStopped.Set();
             }
         }
     }
-    if (joystick.Failure is { } failure) throw new VJoyOutputException(failure);
+
+    async Task MonitorAsync()
+    {
+        try
+        {
+            await joystick.MonitorAsync(() =>
+            {
+                try { local.Suspend(); }
+                finally { ReleaseOutputsNow(); }
+            }, local.Resume, console.ShowConnectionStatus, shutdown.Token);
+        }
+        finally { shutdown.Cancel(); }
+    }
 
     void OnTerminate(PosixSignalContext context)
     {
@@ -381,6 +398,16 @@ async Task RunControlsAsync()
 #endif
             while (await timer.WaitForNextTickAsync(stop))
             {
+                if (!joystick.Connected)
+                {
+                    if (gunnerWasActive)
+                    {
+                        capture.Stop();
+                        diagnosticScreenshots?.ResetTracking();
+                        gunnerWasActive = false;
+                    }
+                    continue;
+                }
                 TurretSample sample;
                 bool gunnerActive = local.Features.IsActive(local.Track) || local.Features.IsActive(local.Fire);
                 if (gunnerWasActive && !gunnerActive) diagnosticScreenshots?.ResetTracking();
@@ -394,10 +421,9 @@ async Task RunControlsAsync()
                         diagnosticScreenshots is { IsBurstActive: true } && GameWindowVisible())
                         sample = new TurretSample(capture.Read(), 0, 0, false);
                 }
-                catch (Exception) when (joystick.Failure is not null)
+                catch (VJoyOutputException)
                 {
-                    shutdown.Cancel();
-                    break;
+                    continue;
                 }
                 catch (Exception error) when (error is not OperationCanceledException)
                 {
@@ -582,28 +608,44 @@ static string RunLogFolder()
 }
 #endif
 
-static async Task RunBindingHelperAsync(BindingHelper helper)
+static async Task RunBindingHelperAsync(VJoyConnection connection, IReadOnlyList<GameControl> controls)
 {
-    while (true)
+    using var stop = new CancellationTokenSource();
+    var monitoring = connection.MonitorAsync(() => { }, () => { }, Console.WriteLine, stop.Token);
+    var menu = new BindingHelper(connection, Console.Out, controls: controls);
+    try
     {
-        Console.WriteLine();
-        Console.WriteLine("Bind the virtual joystick in Star Citizen");
-        Console.WriteLine();
-        helper.List();
-        Console.WriteLine();
-        Console.WriteLine("  Type a number, then select that binding in the game before the countdown ends.");
-        Console.WriteLine("  [Q] Quit");
-
-        int key = Console.IsInputRedirected ? Console.Read() : Console.ReadKey(intercept: true).KeyChar;
-        if (key is < 0 or 'q' or 'Q')
+        while (true)
         {
-            return;
-        }
+            Console.WriteLine();
+            Console.WriteLine("Bind the virtual joystick in Star Citizen");
+            Console.WriteLine();
+            menu.List();
+            Console.WriteLine();
+            Console.WriteLine("  Type a number, then select that binding in the game before the countdown ends.");
+            Console.WriteLine("  [Q] Quit");
 
-        var index = key - '1';
-        if (index >= 0 && index < helper.Controls.Count)
-        {
-            await helper.PulseAsync(helper.Controls[index]);
+            int key = Console.IsInputRedirected ? Console.Read() : Console.ReadKey(intercept: true).KeyChar;
+            if (key is < 0 or 'q' or 'Q') return;
+            int index = key - '1';
+            var device = connection.Device;
+            if (index < 0 || index >= controls.Count || device.Failure is not null) continue;
+
+            // Interrupt a countdown or held pulse as soon as its original device is lost.
+            var helper = new BindingHelper(device, Console.Out, WaitWhileConnected);
+            try { await helper.PulseAsync(controls[index]); }
+            catch (VJoyOutputException) { } // The monitor reports the failure.
+
+            async Task WaitWhileConnected(TimeSpan duration)
+            {
+                await Task.WhenAny(Task.Delay(duration), device.Disconnected);
+                if (device.Failure is { } error) throw new VJoyOutputException(error);
+            }
         }
+    }
+    finally
+    {
+        stop.Cancel();
+        await monitoring;
     }
 }

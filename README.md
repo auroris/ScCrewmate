@@ -35,8 +35,12 @@ window is visible, including when you switch focus. Minimizing or closing the ga
 controls. vJoy walking can continue while minimized and stops when the game closes. Actions
 mapped to keyboard output require game focus and closed chat.
 
-If vJoy rejects a control update, SC Crewmate sends one neutral report and releases the device.
-The console tells you whether vJoy accepted the reset. Restart your crewmate to resume.
+If vJoy rejects a control update, SC Crewmate attempts one neutral report and releases the device.
+If the device disconnects, the crewmate turns off its controls, releases held keys, and shows
+**Waiting for vJoy device**. It retries the same device after 1, 2, and 4 seconds, then every
+5 seconds. **Connected** means the mapped axes and buttons are available and vJoy accepted a
+neutral report. Press and release your walking or gunner hotkey again to resume, or use the
+console switches. In the binding helper, select a binding again after reconnection.
 
 The gunner taps the target control after one second with no selected contact, retries at
 intervals of at least five seconds, and can cycle when the sight reaches its traverse limit or
