@@ -350,11 +350,13 @@ internal sealed partial class ShipTargetBox
             int centerTol = Math.Clamp((int)(length * 0.035), 5, 18);
             foreach (var other in _diagonals)
             {
-                // Four separate corners, up to one faint, must form equal diagonals around one midpoint.
+                // Four separate corners, up to one faint, must form equal diagonals around one midpoint
+                // with a plausible ship-box aspect ratio (|cos| <= 0.75 => aspect <= ~2.65:1, rejecting
+                // skinny vertical false rectangles formed with stray specks above a ship).
                 if (i == other.First || i == other.Second || j == other.First || j == other.Second ||
                     (d.Faint && other.Faint) || Math.Abs(d.X - other.X) > centerTol || Math.Abs(d.Y - other.Y) > centerTol ||
                     Math.Abs(length - other.Length) > length * 0.25 ||
-                    Math.Abs(dx * other.Dx + dy * other.Dy) > length * other.Length * 0.92) continue;
+                    Math.Abs(dx * other.Dx + dy * other.Dy) > length * other.Length * 0.75) continue;
                 var box = new Box((d.X + other.X) / 2, (d.Y + other.Y) / 2, (length + other.Length) / 2);
                 if (found is { } old && DifferentCenters(old, box)) return false;
                 found = box;

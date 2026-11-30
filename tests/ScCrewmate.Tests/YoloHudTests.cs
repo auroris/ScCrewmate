@@ -124,7 +124,9 @@ public sealed class YoloHudTests
         // Frame 4: ship brackets partially occluded so rule-based misses -> hybrid invokes ONE moving 512x512 crop
         // right on the predicted locality and accepts a lower continuation confidence (0.28 < 0.50 acquire, >= 0.21 continue)!
         var frameOccluded = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
-        mock.NextCropDetections = [new NeuralHudDetection(1066, 542, TargetCue.Brackets, Confidence: 0.28, SizePx: 54)];
+        var occludedBox = new NeuralHudDetection(1066, 542, TargetCue.Brackets, Confidence: 0.28, SizePx: 54);
+        PaintBracketCorners(frameOccluded, occludedBox, TargetMarkerColor.Red);
+        mock.NextCropDetections = [occludedBox];
         var s4 = hud.Read(frameOccluded, Width, Height, t0 + 3 * frameStep);
 
         Assert.Equal(TargetCue.Brackets, s4.Cue);
@@ -154,8 +156,11 @@ public sealed class YoloHudTests
 
         // The sight returns with the brackets occluded: the moving crop resumes on the predicted ship at once.
         int sweepsBefore = mock.SweepCalls;
-        mock.NextCropDetections = [new NeuralHudDetection(1064, 542, TargetCue.Brackets, Confidence: 0.28, SizePx: 54)];
-        var resumed = hud.Read(BuildSyntheticFrame(sightGreen: false, redShipAt: null), Width, Height,
+        var resumedFrame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        var resumedBox = new NeuralHudDetection(1064, 542, TargetCue.Brackets, Confidence: 0.28, SizePx: 54);
+        PaintBracketCorners(resumedFrame, resumedBox, TargetMarkerColor.Red);
+        mock.NextCropDetections = [resumedBox];
+        var resumed = hud.Read(resumedFrame, Width, Height,
             t0 + (2 + missedFrames) * frameStep);
 
         Assert.Equal(TargetCue.Brackets, resumed.Cue);
@@ -171,9 +176,13 @@ public sealed class YoloHudTests
         var hud = new TurretHud(selectedColor: null, mock, HudDetectionMode.YoloOnly);
         var frame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
         long t0 = 70_000_000, slow = Stopwatch.Frequency / 30, fast = Stopwatch.Frequency / 60;
-        mock.NextSweepDetections = [new NeuralHudDetection(1420, 340, TargetCue.Brackets, Confidence: 0.72, SizePx: 64)];
+        var b1 = new NeuralHudDetection(1420, 340, TargetCue.Brackets, Confidence: 0.72, SizePx: 64);
+        var b2 = new NeuralHudDetection(1430, 344, TargetCue.Brackets, Confidence: 0.68, SizePx: 64);
+        PaintBracketCorners(frame, b1, TargetMarkerColor.Red);
+        PaintBracketCorners(frame, b2, TargetMarkerColor.Red);
+        mock.NextSweepDetections = [b1];
         _ = hud.Read(frame, Width, Height, t0);
-        mock.NextCropDetections = [new NeuralHudDetection(1430, 344, TargetCue.Brackets, Confidence: 0.68, SizePx: 64)];
+        mock.NextCropDetections = [b2];
         Assert.Equal(TargetCue.Brackets, hud.Read(frame, Width, Height, t0 + slow).Cue);
 
         // The target vanishes. The confirmed locality coasts for 250 ms; fourteen 60 Hz captures fall inside it.
@@ -286,7 +295,13 @@ public sealed class YoloHudTests
         long frameStep = Stopwatch.Frequency / 30; // ~33 ms
 
         // Frame 1 (cold start): runs full-screen sweep; single detection seeds tentative track (withheld to reject flashes).
-        mock.NextSweepDetections = [new NeuralHudDetection(1420, 340, TargetCue.Brackets, Confidence: 0.72, SizePx: 64)];
+        var d1 = new NeuralHudDetection(1420, 340, TargetCue.Brackets, Confidence: 0.72, SizePx: 64);
+        var d2 = new NeuralHudDetection(1430, 344, TargetCue.Brackets, Confidence: 0.68, SizePx: 64);
+        var d3 = new NeuralHudDetection(1442, 349, TargetCue.Brackets, Confidence: 0.25, SizePx: 64);
+        PaintBracketCorners(frame, d1, TargetMarkerColor.Red);
+        PaintBracketCorners(frame, d2, TargetMarkerColor.Red);
+        PaintBracketCorners(frame, d3, TargetMarkerColor.Red);
+        mock.NextSweepDetections = [d1];
         var s1 = hud.Read(frame, Width, Height, t0);
         Assert.Equal(AimRing.Idle, s1.Ring);
         Assert.Equal(TargetCue.None, s1.Cue);
@@ -295,7 +310,7 @@ public sealed class YoloHudTests
 
         // Frame 2: tentative anchor positions a single moving 512x512 crop at (1420, 340) (far off-center!),
         // confirms the target on frame 2 without another full-screen sweep!
-        mock.NextCropDetections = [new NeuralHudDetection(1430, 344, TargetCue.Brackets, Confidence: 0.68, SizePx: 64)];
+        mock.NextCropDetections = [d2];
         var s2 = hud.Read(frame, Width, Height, t0 + frameStep);
         Assert.Equal(TargetCue.Brackets, s2.Cue);
         Assert.True(s2.NeuralDetection);
@@ -305,7 +320,7 @@ public sealed class YoloHudTests
         Assert.InRange(mock.LastCropCenter.Y, 330, 350);
 
         // Frame 3: moving target partially dims to confidence 0.25 -> accepted inside predicted locality!
-        mock.NextCropDetections = [new NeuralHudDetection(1442, 349, TargetCue.Brackets, Confidence: 0.25, SizePx: 64)];
+        mock.NextCropDetections = [d3];
         var s3 = hud.Read(frame, Width, Height, t0 + 2 * frameStep);
         Assert.Equal(TargetCue.Brackets, s3.Cue);
         Assert.True(s3.NeuralDetection);
@@ -363,8 +378,10 @@ public sealed class YoloHudTests
         Assert.True(s2.NeuralDetection);
 
         // Frame 3: target ship enters the screen far to the left -> immediate handoff from DirectionArrow to strong Brackets!
+        var leftShip = new NeuralHudDetection(544, 616, TargetCue.Brackets, Confidence: 0.78, SizePx: 54);
+        PaintBracketCorners(frame, leftShip, TargetMarkerColor.Red);
         mock.NextCropDetections = [];
-        mock.NextSweepDetections = [new NeuralHudDetection(544, 616, TargetCue.Brackets, Confidence: 0.78, SizePx: 54)];
+        mock.NextSweepDetections = [leftShip];
         var s3 = hud.Read(frame, Width, Height, t0 + 2 * step);
         Assert.Equal(TargetCue.Brackets, s3.Cue);
         Assert.True(s3.NeuralDetection);
@@ -425,8 +442,11 @@ public sealed class YoloHudTests
         Assert.False(new TurretHud(TargetMarkerColor.Red, mock, HudDetectionMode.RulesOnly).Read(normalFrame, Width, Height, t0).SightLimitReached);
 
         // Meanwhile, a REAL enemy ship high in the windshield at (900, 210) is NOT blocked and confirms cleanly!
-        mock.NextSweepDetections = [new NeuralHudDetection(900, 210, TargetCue.Brackets, Confidence: 0.78, SizePx: 54)];
-        mock.NextCropDetections = [new NeuralHudDetection(902, 212, TargetCue.Brackets, Confidence: 0.76, SizePx: 54)];
+        var real1 = new NeuralHudDetection(900, 210, TargetCue.Brackets, Confidence: 0.78, SizePx: 54);
+        var real2 = new NeuralHudDetection(902, 212, TargetCue.Brackets, Confidence: 0.76, SizePx: 54);
+        PaintBracketCorners(frame, real1, TargetMarkerColor.Red);
+        mock.NextSweepDetections = [real1];
+        mock.NextCropDetections = [real2];
         Assert.Equal(TargetCue.None, hud.Read(frame, Width, Height, t0 + 6 * step).Cue);
         var acquired = hud.Read(frame, Width, Height, t0 + 7 * step);
         Assert.Equal(TargetCue.Brackets, acquired.Cue);
@@ -508,6 +528,98 @@ public sealed class YoloHudTests
         Assert.Equal(TargetCue.None, ReadRepeatedNeuralFrame(frame, TargetMarkerColor.Red, explosion).Cue);
     }
 
+    [Fact]
+    public void RejectsNeuralBracketsOnEmptyCrosshairWithZeroColorEvidence()
+    {
+        var frame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        // Mimics a large YOLO self-lock centered on the empty crosshair over dark space (0 red/white corner pixels).
+        var emptyCrosshair = new NeuralHudDetection(Width / 2, Height / 2, TargetCue.Brackets, 0.75, 224);
+
+        Assert.Equal(TargetCue.None, ReadRepeatedNeuralFrame(frame, TargetMarkerColor.Red, emptyCrosshair).Cue);
+        using var mockAuto = new StubNeuralDetector { NextSweepDetections = [emptyCrosshair], NextCropDetections = [emptyCrosshair] };
+        var autoHud = new TurretHud(selectedColor: null, mockAuto, HudDetectionMode.YoloOnly);
+        _ = autoHud.Read(frame, Width, Height, Stopwatch.Frequency);
+        Assert.Equal(TargetCue.None, autoHud.Read(frame, Width, Height, Stopwatch.Frequency + Stopwatch.Frequency / 10).Cue);
+    }
+
+    [Fact]
+    public void RejectsNeuralBracketsWithRedKillFeedOnlyBelowCenter()
+    {
+        var frame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        var selfLock = new NeuralHudDetection(Width / 2, Height / 2, TargetCue.Brackets, 0.72, 220);
+        // Paint bright red kill-feed text strictly below center (y = +95..+105), zero red in upper half.
+        int red = unchecked((int)0xFF_E0_28_20);
+        for (int y = Height / 2 + 95; y <= Height / 2 + 105; y++)
+            frame.AsSpan(y * Width + Width / 2 - 40, 81).Fill(red);
+
+        Assert.Equal(TargetCue.None, ReadRepeatedNeuralFrame(frame, TargetMarkerColor.Red, selfLock).Cue);
+    }
+
+    [Fact]
+    public void AutoModeLatchesTargetColorEarlyAndBlocksOppositeColorNeuralDistractor()
+    {
+        var mock = new StubNeuralDetector();
+        var hud = new TurretHud(selectedColor: null, mock, HudDetectionMode.Hybrid);
+        long t0 = 90_000_000, step = Stopwatch.Frequency / 30;
+
+        // Frame 1 & 2: acquire a red target in auto mode -> latches _activeTargetColor = Red!
+        var redFrame = BuildSyntheticFrame(sightGreen: false, redShipAt: (1060, 540));
+        _ = hud.Read(redFrame, Width, Height, t0);
+        var acquired = hud.Read(redFrame, Width, Height, t0 + step);
+        Assert.Equal(TargetCue.Brackets, acquired.Cue);
+        Assert.Equal(TargetMarkerColor.Red, acquired.MarkerColor);
+
+        // Frame 3: red target is momentarily occluded while a bright white distractor appears nearby.
+        // Because auto mode holds "current target is red", YOLO rejects the white distractor!
+        var whiteDistractorFrame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        var whiteDistractor = new NeuralHudDetection(1064, 542, TargetCue.Brackets, 0.85, 56);
+        PaintBracketCorners(whiteDistractorFrame, whiteDistractor, TargetMarkerColor.White);
+        mock.NextCropDetections = [whiteDistractor];
+        mock.NextSweepDetections = [whiteDistractor];
+
+        var occluded = hud.Read(whiteDistractorFrame, Width, Height, t0 + 2 * step);
+        Assert.Equal(TargetCue.None, occluded.Cue);
+    }
+
+    [Fact]
+    public void ExplicitNoTargetPanelClearsActiveTrackAndColorImmediately()
+    {
+        var mock = new StubNeuralDetector();
+        var hud = new TurretHud(selectedColor: null, mock, HudDetectionMode.Hybrid);
+        long t0 = 100_000_000, step = Stopwatch.Frequency / 30;
+
+        // Acquire red target.
+        var redFrame = BuildSyntheticFrame(sightGreen: false, redShipAt: (1060, 540));
+        _ = hud.Read(redFrame, Width, Height, t0);
+        var acquired = hud.Read(redFrame, Width, Height, t0 + step);
+        Assert.Equal(TargetCue.Brackets, acquired.Cue);
+        Assert.Equal(TargetMarkerColor.Red, acquired.MarkerColor);
+
+        // Target explodes and right contact panel displays "NO TARGET" while residual red pixels/YOLO detection linger.
+        var deadFrame = BuildSyntheticFrame(sightGreen: false, redShipAt: (1060, 540));
+        PaintNoTargetPanel(deadFrame, originX: 1676, originY: 377);
+        var lingering = new NeuralHudDetection(1060, 540, TargetCue.Brackets, 0.85, 56);
+        mock.NextCropDetections = [lingering];
+        mock.NextSweepDetections = [lingering];
+
+        var cleared = hud.Read(deadFrame, Width, Height, t0 + 2 * step);
+        Assert.True(cleared.NoTargetVisible);
+        Assert.False(cleared.SelectedContactVisible);
+        Assert.Equal(TargetCue.None, cleared.Cue);
+
+        // Because NO TARGET cleared the latched red color state, a subsequent white target can now acquire immediately!
+        var whiteFrame = BuildSyntheticFrame(sightGreen: false, redShipAt: null);
+        var whiteShip = new NeuralHudDetection(1220, 420, TargetCue.Brackets, 0.82, 56);
+        PaintBracketCorners(whiteFrame, whiteShip, TargetMarkerColor.White);
+        mock.NextSweepDetections = [whiteShip];
+        mock.NextCropDetections = [whiteShip];
+
+        _ = hud.Read(whiteFrame, Width, Height, t0 + 4 * step);
+        var nextTarget = hud.Read(whiteFrame, Width, Height, t0 + 5 * step);
+        Assert.Equal(TargetCue.Brackets, nextTarget.Cue);
+        Assert.Equal(TargetMarkerColor.White, nextTarget.MarkerColor);
+    }
+
     private static TurretSight ReadRepeatedNeuralFrame(int[] frame, TargetMarkerColor pinned, params NeuralHudDetection[] detections)
     {
         using var mock = new StubNeuralDetector { NextSweepDetections = detections, NextCropDetections = detections };
@@ -518,9 +630,43 @@ public sealed class YoloHudTests
 
     private static void PaintMarker(int[] frame, NeuralHudDetection detection, TargetMarkerColor color)
     {
+        if (detection.Cue == TargetCue.Brackets)
+        {
+            PaintBracketCorners(frame, detection, color);
+            return;
+        }
         int pixel = color == TargetMarkerColor.Red ? 0xE02820 : 0xEAEAEA;
         for (int y = (int)detection.Y - 5; y <= (int)detection.Y + 5; y++)
             frame.AsSpan(y * Width + (int)detection.X - 5, 11).Fill(pixel);
+    }
+
+    private static void PaintBracketCorners(int[] frame, NeuralHudDetection detection, TargetMarkerColor color)
+    {
+        int pixel = color == TargetMarkerColor.Red ? 0xE02820 : 0xEAEAEA;
+        int cx = (int)Math.Round(detection.X), cy = (int)Math.Round(detection.Y);
+        int half = Math.Clamp((int)Math.Round(detection.SizePx * 0.45), 10, 180);
+        foreach (int sx in new[] { -1, 1 })
+        foreach (int sy in new[] { -1, 1 })
+        for (int k = 0; k < 5; k++)
+        {
+            int x1 = cx + sx * (half - k), y1 = cy + sy * half;
+            int x2 = cx + sx * half, y2 = cy + sy * (half - k);
+            if (x1 >= 0 && x1 < Width && y1 >= 0 && y1 < Height) frame[y1 * Width + x1] = pixel;
+            if (x2 >= 0 && x2 < Width && y2 >= 0 && y2 < Height) frame[y2 * Width + x2] = pixel;
+        }
+    }
+
+    private static void PaintNoTargetPanel(int[] frame, int originX, int originY)
+    {
+        // Paint cyan pixels at the NO TARGET stroke positions with dark gaps beside them.
+        (int X, int Y)[] strokes =
+        [
+            (0, 5), (3, 7), (9, 5), (15, 7), (23, 5), (36, 6), (43, 12), (46, 5),
+            (50, 10), (55, 6), (62, 10), (69, 3), (77, 2), (88, 7), (97, 4), (101, 1),
+        ];
+        int cyan = unchecked((int)0xFF_38_C8_F0);
+        foreach (var (sx, sy) in strokes)
+            frame[(originY + sy) * Width + originX + sx] = cyan;
     }
 
     private static int[] BuildSyntheticFrame(bool sightGreen, (int X, int Y)? redShipAt)

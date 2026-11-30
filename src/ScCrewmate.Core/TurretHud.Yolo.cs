@@ -153,6 +153,7 @@ public sealed partial class TurretHud
         double greenBracketMaxR2 = (140.0 * viewport.Scale) * (140.0 * viewport.Scale);
         TrackLocality? confirmedLocality = hasTimestamp ? _trackFilter.PredictLocality(now) : null;
         bool checkNameplates = detectionMode == HudDetectionMode.Hybrid;
+        var expectedColor = EffectiveTargetColor;
 
         foreach (var d in detections)
         {
@@ -191,23 +192,35 @@ public sealed partial class TurretHud
                 if (rad < minArrowR || rad > maxArrowR) continue;
             }
 
-            // When marker color is pinned (--target-color red/white), check a 1x1 pixel patch (not 2x2 subsampled,
-            // because a 1.0x bearing arrow has only ~18-25 colored pixels total) using pure HUD red strength so
-            // orange asteroids are rejected while thin red arrows beside bright HUD text are preserved.
-            if (selectedColor is { } pinned && !MatchesPinnedColor(frame, viewport.Width, viewport.Height, d, pinned))
+            // Require physical HUD marker pixel evidence in the predicted box/arrow extent.
+            // When target color is pinned (--target-color) or already latched for the active engagement,
+            // enforce that exact color; on cold start in auto mode, require genuine red or white evidence
+            // so empty crosshairs, kill-feed text, and bare space/asteroids can never self-lock.
+            bool centeredLargeOnIdleSight = d.Cue == TargetCue.Brackets && !sight.GreenRing &&
+                d.SizePx >= 140.0 * viewport.Scale && sd2 <= (24.0 * viewport.Scale) * (24.0 * viewport.Scale);
+            double excludeSightRadius = centeredLargeOnIdleSight ? 64.0 * viewport.Scale : 0.0;
+            if (expectedColor is { } requiredColor)
+            {
+                if (!HasMarkerEvidence(frame, viewport.Width, viewport.Height, d, requiredColor, nativeSightCenter, excludeSightRadius))
+                    continue;
+            }
+            else if (!HasMarkerEvidence(frame, viewport.Width, viewport.Height, d, TargetMarkerColor.Red, nativeSightCenter, 0.0) &&
+                     !HasMarkerEvidence(frame, viewport.Width, viewport.Height, d, TargetMarkerColor.White, nativeSightCenter, excludeSightRadius))
+            {
                 continue;
+            }
 
             if (d.Cue == TargetCue.Brackets && d.Confidence >= NeuralBracketAcquireConfidence)
                 hasStrongBrackets = true;
 
-            // Keep Color null unless explicitly pinned (a bright planet behind a red bracket can flip pixel-inferred color
-            // between adjacent frames!) and leave Size null so rule-based corner diagonals hand off cleanly to YOLO boxes.
+            // Keep Color null unless pinned or latched, and leave Size null so rule-based corner diagonals
+            // hand off cleanly to YOLO boxes.
             _neuralCandidates.Add(new TargetCandidate(
                 d.X,
                 d.Y,
                 d.Cue,
                 d.Confidence,
-                selectedColor,
+                expectedColor,
                 Size: null,
                 ImmediateConfirm: !hasTimestamp));
         }
@@ -230,7 +243,7 @@ public sealed partial class TurretHud
                 break;
             }
         }
-        var displayColor = selectedColor
+        var displayColor = expectedColor
             ?? InferMarkerColor(frame, viewport.Width, viewport.Height,
                 new NeuralHudDetection(selected.X, selected.Y, selected.Cue, selected.Confidence, selectedSize))
             ?? _lastColor;
@@ -260,24 +273,20 @@ public sealed partial class TurretHud
 
     // Up to this half-width the whole square around a ship box is sampled. Beyond it only a band inside the
     // square's edge is, where the four corner glyphs sit, so a large ship's hull cannot outvote its marker color.
-    private const int MarkerSquareMaxRadius = 48;
-    private const int MarkerBandMaxRadius = 180;
+    private const int MarkerSquareMaxRadius = 56;
+    private const int MarkerBandMaxRadius = 220;
 
-    /// <param name="maxRadius">
-    /// <see cref="MarkerSquareMaxRadius"/> keeps the plain square that the pinned-color thresholds were tuned on;
-    /// <see cref="MarkerBandMaxRadius"/> switches large boxes to the corner band.
-    /// </param>
     private static (int Red, int PureRed, int Orange, int White) CountMarkerPixels(ReadOnlySpan<int> frame, int width, int height, NeuralHudDetection d, int step,
-        int maxRadius = MarkerSquareMaxRadius)
+        int maxRadius = MarkerBandMaxRadius)
     {
         int radius = d.Cue == TargetCue.DirectionArrow
             ? 16
-            : Math.Clamp((int)Math.Round(d.SizePx * 0.55), 14, maxRadius);
+            : Math.Clamp((int)Math.Round(d.SizePx * 0.58), 16, maxRadius);
         // The band is read at every pixel: the one-pixel corner strokes slip between a coarser grid.
         int inner = 0;
         if (radius > MarkerSquareMaxRadius)
         {
-            inner = radius - Math.Max(14, radius / 4);
+            inner = radius - Math.Max(20, radius / 3);
             step = 1;
         }
         int cx = (int)Math.Round(d.X), cy = (int)Math.Round(d.Y);
@@ -301,7 +310,7 @@ public sealed partial class TurretHud
                     if (RedMarkerStrength(r, g, b) >= RedArrowCore) pureRed++;
                     else if (r >= 120 && g > b + 24) orange++;
                 }
-                else if (IsTargetPixel(px, TargetMarkerColor.White))
+                else if (IsTargetPixel(px, TargetMarkerColor.White, whiteMinimum: 165))
                 {
                     white++;
                 }
@@ -310,37 +319,119 @@ public sealed partial class TurretHud
         return (red, pureRed, orange, white);
     }
 
-    private static bool MatchesPinnedColor(ReadOnlySpan<int> frame, int width, int height, NeuralHudDetection d, TargetMarkerColor pinned)
+    /// <summary>
+    /// Verifies physical HUD marker pixel evidence inside the predicted detection box.
+    /// For bearing arrows, checks compact pure HUD-red or crisp white arrow strokes.
+    /// For ship brackets, scans the full predicted extent (or corner band for large ships up to 440 px)
+    /// and requires genuine bracket strokes in both upper and lower halves across at least two quadrants,
+    /// eliminating empty-crosshair, kill-feed-below-crosshair, and orange-fireball false locks on any ship.
+    /// </summary>
+    private static bool HasMarkerEvidence(ReadOnlySpan<int> frame, int width, int height, NeuralHudDetection d,
+        TargetMarkerColor color, Point sightCenter, double excludeSightRadius)
     {
-        // Dense 1x1 scan for tiny 1-px bearing arrows; 2x2 scan is plenty for larger ship brackets.
-        int step = d.Cue == TargetCue.DirectionArrow ? 1 : 2;
-        var (red, pureRed, orange, white) = CountMarkerPixels(frame, width, height, d, step);
         if (d.Cue == TargetCue.DirectionArrow)
         {
-            // A 1.0x red arrow contains pure HUD-red strokes (not orange asteroid highlights where G >> B)
-            // and is compact (unlike a solid orange rock face filling hundreds of pixels).
-            return pinned == TargetMarkerColor.Red
-                ? pureRed >= 5
-                : white >= 10 && pureRed < 5;
+            var (_, arrowPureRed, _, arrowWhite) = CountMarkerPixels(frame, width, height, d, step: 1, maxRadius: 16);
+            return color == TargetMarkerColor.Red
+                ? arrowPureRed >= 5
+                : arrowWhite >= 10 && arrowPureRed < 5;
         }
 
-        // For ship brackets, reject when opposing color dominates or a bright orange explosion fills the box
-        // without pure HUD-red bracket strokes.
-        return pinned == TargetMarkerColor.Red
-            ? !(red < 4 && white >= 16) && !(orange >= 35 && pureRed < 8)
-            : !(white < 6 && red >= 10);
+        // Scan the full predicted box (no inner blind hole) so oversized YOLO boxes that include a ship's
+        // nameplate below a compact fighter still observe all four corners inside the central region.
+        // When checking white evidence on a huge box centered directly on our idle crosshair, exclude our own
+        // crosshair reticle disc so our own white/cyan crosshair bars cannot masquerade as white ship brackets.
+        int radius = Math.Clamp((int)Math.Round(d.SizePx * 0.58), 16, MarkerBandMaxRadius);
+        double excludeR2 = color == TargetMarkerColor.White && excludeSightRadius > 0
+            ? excludeSightRadius * excludeSightRadius
+            : 0.0;
+        int cx = (int)Math.Round(d.X), cy = (int)Math.Round(d.Y);
+        int x0 = Math.Max(0, cx - radius);
+        int x1 = Math.Min(width - 1, cx + radius);
+        int y0 = Math.Max(0, cy - radius);
+        int y1 = Math.Min(height - 1, cy + radius);
+
+        int pureRed = 0, orange = 0, white = 0;
+        int up = 0, down = 0, q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+        bool wantRed = color == TargetMarkerColor.Red;
+
+        for (int y = y0; y <= y1; y++)
+        {
+            int row = y * width;
+            bool isUp = y <= cy + 3;
+            bool isDown = y >= cy - 3;
+            double sdy = y - sightCenter.Y;
+            double sdy2 = sdy * sdy;
+            for (int x = x0; x <= x1; x++)
+            {
+                if (excludeR2 > 0)
+                {
+                    double sdx = x - sightCenter.X;
+                    if (sdx * sdx + sdy2 <= excludeR2) continue;
+                }
+                int px = frame[row + x];
+                var (r, g, b) = Channels(px);
+                bool matched = false;
+                if (r > 58 && r > g + 30 && r > b + 25)
+                {
+                    if (RedMarkerStrength(r, g, b) >= RedArrowCore)
+                    {
+                        pureRed++;
+                        matched = wantRed;
+                    }
+                    else if (r >= 120 && g > b + 24)
+                    {
+                        orange++;
+                    }
+                }
+                else
+                {
+                    int min = Math.Min(r, Math.Min(g, b));
+                    int max = Math.Max(r, Math.Max(g, b));
+                    if (min >= 165 && max - min <= 42)
+                    {
+                        white++;
+                        matched = !wantRed;
+                    }
+                }
+                if (!matched) continue;
+                if (isUp)
+                {
+                    up++;
+                    if (x <= cx + 3) q0++;
+                    if (x >= cx - 3) q1++;
+                }
+                if (isDown)
+                {
+                    down++;
+                    if (x <= cx + 3) q2++;
+                    if (x >= cx - 3) q3++;
+                }
+            }
+        }
+
+        int quads = (q0 > 0 ? 1 : 0) + (q1 > 0 ? 1 : 0) + (q2 > 0 ? 1 : 0) + (q3 > 0 ? 1 : 0);
+        if (wantRed)
+        {
+            return pureRed >= 4 && up >= 1 && down >= 1 && quads >= 2 &&
+                !(pureRed < 6 && white >= 24 && white >= pureRed * 4) &&
+                !(orange >= 60 && pureRed < 8);
+        }
+        return white >= 6 && up >= 1 && down >= 1 && quads >= 2 &&
+            !(white < 12 && pureRed >= 10);
     }
 
     private static TargetMarkerColor? InferMarkerColor(ReadOnlySpan<int> frame, int width, int height, NeuralHudDetection d)
     {
-        var (red, pureRed, _, white) = CountMarkerPixels(frame, width, height, d, step: d.Cue == TargetCue.DirectionArrow ? 1 : 2,
-            maxRadius: MarkerBandMaxRadius);
+        var (red, pureRed, _, white) = CountMarkerPixels(frame, width, height, d, step: 1, maxRadius: MarkerBandMaxRadius);
         if (d.Cue == TargetCue.DirectionArrow)
         {
-            if (pureRed >= 6) return TargetMarkerColor.Red;
-            if (white >= 12 && pureRed < 4) return TargetMarkerColor.White;
+            if (pureRed >= 5) return TargetMarkerColor.Red;
+            if (white >= 10 && pureRed < 5) return TargetMarkerColor.White;
             return null;
         }
+        if (pureRed >= 4 && pureRed >= white * 2) return TargetMarkerColor.Red;
+        if (white >= 8 && white >= pureRed * 2 && white >= red) return TargetMarkerColor.White;
         if (red >= 8 && red >= white * 2) return TargetMarkerColor.Red;
         if (white >= 12 && white >= red * 2) return TargetMarkerColor.White;
         return null;

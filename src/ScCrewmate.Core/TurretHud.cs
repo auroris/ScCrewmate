@@ -16,6 +16,7 @@ public readonly record struct TurretSight(TargetCue Cue, double X, double Y, Aim
     public bool TemporalBox { get; init; }
     public bool PanelConfirmedBox { get; init; }
     public bool SelectedContactVisible { get; init; }
+    public bool NoTargetVisible { get; init; }
     public bool SightLimitReached { get; init; }
     public bool NeuralDetection { get; init; }
     public double SightScale { get; init; } = 1;
@@ -39,6 +40,7 @@ public sealed partial class TurretHud(
     private const int ExpandedLargeRingRadius = 98;
     private const double ExpandedSightRadius = ExpandedLargeRingRadius / LargeSightScale;
     private const double MaxPredictionAgeMs = 150;
+    private const double TargetColorHoldMs = 2000;
     private static readonly double[] SightScales = [.. YoloCropHelper.SupportedSightScales];
     private readonly byte[] _markerPixels = new byte[Size * Size];
     private readonly int[] _centerPixels = new int[Size * Size];
@@ -71,10 +73,16 @@ public sealed partial class TurretHud(
     private BoxReading? _previousBox, _lastBox;
     private long _lastPositionTime;
     private TargetMarkerColor? _lastColor;
+    // Early-latched target color for the current engagement in auto mode; held until proven otherwise
+    // (explicit NO TARGET, sustained absence, or a fresh authoritative opposite-color NamedBox).
+    private TargetMarkerColor? _activeTargetColor;
+    private long _activeTargetLastSeenAt;
+    private SelectedContactPanel.Anchor _contactAnchor;
     private MarkerReading? _pendingMarker, _lastMarker;
     private (Point Center, double Scale, long Time)? _lastSight;
     // When the rule reader last saw the selected ship's nameplate. Neural boxes carry its offset only briefly.
     private long? _nameplateSeenAt;
+    private TargetMarkerColor? EffectiveTargetColor => selectedColor ?? _activeTargetColor;
     private static readonly Point[] RingSamples = MakeRingSamples(RingRadius);
     private static readonly Point[] ExpandedSightSamples = MakeRingSamples(ExpandedSightRadius);
     private static readonly Dictionary<double, (Point[] Normal, Point[] Expanded)> ScaledRingSamples =
@@ -149,11 +157,20 @@ public sealed partial class TurretHud(
     /// <summary>Forgets every tracked marker, sight and color. Call when capture stops or the game window changes.</summary>
     public void Reset()
     {
+        ClearActiveTarget();
+        _lastSight = null;
+        _contactAnchor = default;
+        _lastFullSweepAt = 0;
+    }
+
+    private void ClearActiveTarget()
+    {
         _lastBox = _previousBox = null;
         _pendingMarker = _lastMarker = null;
-        _lastSight = null;
         _lastColor = null;
-        _lastPositionTime = _lastFullBoxTime = _lastFullSweepAt = 0;
+        _activeTargetColor = null;
+        _activeTargetLastSeenAt = 0;
+        _lastPositionTime = _lastFullBoxTime = 0;
         _nameplateSeenAt = null;
         _trackFilter.Reset();
         _trackedArrow.Clear();
@@ -310,15 +327,42 @@ public sealed partial class TurretHud(
         if (_lastBox.HasValue && (capturedAt is not { } now || now <= _lastPositionTime ||
             Stopwatch.GetElapsedTime(_lastPositionTime, now).TotalMilliseconds > MaxPredictionAgeMs))
             _lastBox = _previousBox = null;
+        ContactPanelState panelState = capturedAt.HasValue
+            ? SelectedContactPanel.Read(frame, viewport.Width, viewport.Height, ref _contactAnchor)
+            : ContactPanelState.Unknown;
+        bool selectedContactVisible = false;
+        bool noTargetVisible = false;
+        if (capturedAt is { } panelTime)
+        {
+            if (panelState == ContactPanelState.Selected)
+            {
+                selectedContactVisible = true;
+                if (_activeTargetColor.HasValue) _activeTargetLastSeenAt = panelTime;
+            }
+            else if (panelState == ContactPanelState.NoTarget)
+            {
+                noTargetVisible = true;
+                ClearActiveTarget();
+            }
+            else if (_activeTargetColor.HasValue && _activeTargetLastSeenAt != 0 &&
+                (panelTime < _activeTargetLastSeenAt ||
+                 Stopwatch.GetElapsedTime(_activeTargetLastSeenAt, panelTime).TotalMilliseconds > TargetColorHoldMs))
+            {
+                _activeTargetColor = null;
+                _activeTargetLastSeenAt = 0;
+            }
+        }
         var sight = new TurretSight
         {
             Ring = IsRingGreen(frame, viewport, c) ? AimRing.Green : AimRing.Idle,
-            SelectedContactVisible = capturedAt.HasValue && SelectedContactPanel.Visible(frame, viewport.Width, viewport.Height),
+            SelectedContactVisible = selectedContactVisible,
+            NoTargetVisible = noTargetVisible,
             SightLimitReached = HasRedSightBars(pixels, c),
             SightOffset = (c.X - Middle, c.Y - Middle),
             SightScale = viewport.Scale,
             CapturedAt = capturedAt,
         };
+        if (noTargetVisible) return sight;
         var pending = _pendingMarker;
         var last = _lastMarker;
         MarkerReading? candidate = null;
@@ -337,7 +381,7 @@ public sealed partial class TurretHud(
         }
         else
         {
-            var preferred = selectedColor ?? _lastColor ?? TargetMarkerColor.Red;
+            var preferred = EffectiveTargetColor ?? _lastColor ?? TargetMarkerColor.Red;
             bool contactPanel = sight.SelectedContactVisible;
             candidate = ReadMarkers(frame, viewport, pixels, c, sight, preferred, contactPanel);
             if (!selectedColor.HasValue && (candidate is null || (_lastColor is null && !candidate.Value.NamedBox &&
@@ -345,6 +389,8 @@ public sealed partial class TurretHud(
             {
                 var other = preferred == TargetMarkerColor.Red ? TargetMarkerColor.White : TargetMarkerColor.Red;
                 var alternate = ReadMarkers(frame, viewport, pixels, c, sight, other, contactPanel);
+                // In auto mode, rules may prove an opposite-color target switch via an authoritative NamedBox
+                // or two consecutive agreeing opposite-color sightings (enforced by NeedsConfirmation + AgreesWith).
                 if (candidate is null || alternate is { NamedBox: true }) candidate = alternate;
             }
             withheld = candidate is { } proposed && NeedsConfirmation(proposed, last, capturedAt, viewport.Scale) &&
@@ -432,7 +478,15 @@ public sealed partial class TurretHud(
             ];
             _trackFilter.Update(confirmedCandidate, trackTime);
         }
-        _lastColor = marker.Sight.MarkerColor ?? _lastColor;
+        if (marker.Sight.MarkerColor is { } acceptedColor)
+        {
+            _lastColor = acceptedColor;
+            if (capturedAt is { } colorTime)
+            {
+                _activeTargetColor = acceptedColor;
+                _activeTargetLastSeenAt = colorTime;
+            }
+        }
         _lastMarker = marker;
         return marker.Sight;
     }
@@ -486,11 +540,17 @@ public sealed partial class TurretHud(
             last is { Sight.Cue: TargetCue.Brackets or TargetCue.Predicted or TargetCue.LockReticle } prior &&
             !changingColor && Recent(prior.Sight.CapturedAt, capturedAt) &&
             DistanceSquared(prior.Position, marker.Position) > nativeJumpLimit * nativeJumpLimit;
+        // Require 2-frame agreement when a NamedBox suddenly balloons or shrinks in diagonal size
+        // (guards against 1-frame spurious corner pairings with distant specks or unselected markers).
+        bool sizeJumped = capturedAt.HasValue && marker.NamedBox && !changingColor &&
+            last is { Sight.Cue: TargetCue.Brackets or TargetCue.Predicted or TargetCue.LockReticle, Measurement.Diagonal: { } prevDiag } priorSized &&
+            marker.Measurement?.Diagonal is { } curDiag && Recent(priorSized.Sight.CapturedAt, capturedAt) &&
+            Math.Abs(curDiag - prevDiag) > Math.Max(prevDiag * 0.45, 24.0);
         // Never snap to a distant ship on a single frame while the auto-gimbal ring is actively locked green.
         bool greenJump = capturedAt.HasValue && marker.Sight.GreenRing && marker.Sight.Cue == TargetCue.Brackets &&
             marker.Sight.TargetOffset is { } off && (off.X * off.X + off.Y * off.Y) > 85 * 85 &&
             !AgreesWith(last, marker);
-        return jumped || greenJump || (weak && (changingColor || (capturedAt.HasValue && !AgreesWith(last, marker))));
+        return jumped || sizeJumped || greenJump || (weak && (changingColor || (capturedAt.HasValue && !AgreesWith(last, marker))));
     }
 
     private MarkerReading? ReadGreenLock(ReadOnlySpan<int> frame, Viewport viewport, Point c, TurretSight sight,
@@ -499,10 +559,10 @@ public sealed partial class TurretHud(
         var nativeSight = viewport.ToFrame(c);
         var found = _greenLock.Find(frame, viewport.Width, viewport.Height, nativeSight, viewport.Scale);
         if (found is not { } lockPoint) return null;
-        // Respect pinned marker color: do not lock onto a clearly named opposing-color ship inside the ring.
-        if (selectedColor is { } pinned)
+        // Respect pinned or latched target color: do not lock onto a clearly named opposing-color ship inside the ring.
+        if (EffectiveTargetColor is { } expectedColor)
         {
-            var other = pinned == TargetMarkerColor.Red ? TargetMarkerColor.White : TargetMarkerColor.Red;
+            var other = expectedColor == TargetMarkerColor.Red ? TargetMarkerColor.White : TargetMarkerColor.Red;
             // Only a box centered within 48 px of the lock matters. Its corners and nameplate lie within the
             // largest box's half diagonal of that center, so search that window rather than the whole capture.
             const int reach = 48 + ShipTargetBox.MaxDiagonal / 2 + 96;
@@ -521,7 +581,7 @@ public sealed partial class TurretHud(
             aim = Project(prior, current);
             measurement = current;
         }
-        var lockedSight = FollowBrackets(target, aim, c, sight with { MarkerColor = selectedColor ?? _lastColor }) with
+        var lockedSight = FollowBrackets(target, aim, c, sight with { MarkerColor = EffectiveTargetColor ?? _lastColor }) with
         {
             Cue = TargetCue.LockReticle,
         };
