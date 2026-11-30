@@ -35,21 +35,25 @@ class NativeCropRunner:
         providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in ort.get_available_providers() else ["CPUExecutionProvider"]
         self.session = ort.InferenceSession(str(onnx_path), providers=providers)
         self.in_name = self.session.get_inputs()[0].name
+        # A model converted by uint8_input.py scales bytes itself; an Ultralytics export takes float32 in 0..1.
+        self.byte_input = self.session.get_inputs()[0].type == "tensor(uint8)"
+        self.in_dtype = np.uint8 if self.byte_input else np.float32
         self.conf_floor = conf_floor
         self.provider = self.session.get_providers()[0]
         # Warm up both batch=1 (moving locality crop) and batch=12 (full-screen cold-start sweep)
         for bs in (1, len(FULL_TILES)):
-            dummy = np.zeros((bs, 3, CROP, CROP), dtype=np.float32)
+            dummy = np.zeros((bs, 3, CROP, CROP), dtype=self.in_dtype)
             for _ in range(3):
                 self.session.run(None, {self.in_name: dummy})
 
     def run_crops(self, rgb: np.ndarray, origins: list[tuple[int, int]]) -> tuple[list[Detection], float]:
         """Run one batched CUDA inference across 1 or more native 1:1 512x512 crops (no resizing!)."""
         t0 = time.perf_counter_ns()
-        batch = np.empty((len(origins), 3, CROP, CROP), dtype=np.float32)
+        batch = np.empty((len(origins), 3, CROP, CROP), dtype=self.in_dtype)
         for i, (left, top) in enumerate(origins):
             batch[i] = rgb[top : top + CROP, left : left + CROP].transpose(2, 0, 1)
-        batch *= (1.0 / 255.0)
+        if not self.byte_input:
+            batch *= np.float32(1.0) / np.float32(255.0)
         outputs = self.session.run(None, {self.in_name: batch})[0]  # (B, 6, N)
 
         raw_dets: list[Detection] = []

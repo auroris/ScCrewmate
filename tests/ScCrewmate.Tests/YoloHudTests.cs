@@ -55,6 +55,25 @@ public sealed class YoloHudTests
     }
 
     [Fact]
+    public void BytePackingMatchesFloatPackingScaledBy255()
+    {
+        // Every channel value at an unaligned origin, so the vector and tail paths both run.
+        var frame = new int[Width * Height];
+        for (int i = 0; i < frame.Length; i++) frame[i] = (int)((uint)i * 2654435761u) | unchecked((int)0xFF000000);
+        const int left = 333, top = 211;
+
+        var floats = new float[2 * YoloCropHelper.TileFloats];
+        var bytes = new byte[2 * YoloCropHelper.TileFloats];
+        YoloCropHelper.PackCropNchw(frame, Width, left, top, floats, batchIndex: 1);
+        YoloCropHelper.PackCropNchw(frame, Width, left, top, bytes, batchIndex: 1);
+
+        for (int i = 0; i < bytes.Length; i++)
+            Assert.Equal(floats[i], bytes[i] * (1.0f / 255.0f));
+        Assert.Equal(0, bytes[..YoloCropHelper.TileFloats].Max());
+        Assert.Equal(255, bytes.Max());
+    }
+
+    [Fact]
     public void DecodeBatchOutputAppliesTileOffsetsEdgeFilterArrowRingAndNms()
     {
         // Two overlapping tiles, 4 anchors each, layout [2, 6, 4].

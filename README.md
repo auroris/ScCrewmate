@@ -218,6 +218,9 @@ supply the sight position, the ring color and the traverse-limit bars.
 missing model falls back to rules. If the model throws during play, Agent switches to rules for
 the rest of the run and reports it in the console.
 
+The bundled model takes RGB bytes and scales them itself. `--model` also accepts a plain
+Ultralytics export with float input, which the agent detects at load time.
+
 Training and evaluation scripts for the model live in [tools/hud_detector](tools/hud_detector/README.md).
 
 ## Virtual joystick

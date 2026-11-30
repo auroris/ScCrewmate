@@ -6,7 +6,8 @@ namespace ScCrewmate.Windows;
 /// <summary>
 /// DirectML GPU-accelerated YOLO11n HUD marker detector operating on native 1:1 512x512 crops.
 /// Uses separate fixed-batch ONNX sessions (batch=1 moving-locality crop and batch=N full-screen tile sweep)
-/// so DirectML compiles static metacommands without dynamic-shape reallocation stalls.
+/// so DirectML compiles static metacommands without dynamic-shape reallocation stalls. A model with a uint8 input
+/// (scaled by 1/255 in its graph) gets RGB bytes, a quarter of the float32 input; any other model gets float32.
 /// </summary>
 public sealed class OnnxYoloHudDetector : INeuralHudDetector
 {
@@ -29,6 +30,8 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
 
     public string ProviderName { get; }
     public string ModelPath => _modelPath;
+    /// <summary>True when the model takes uint8 pixels rather than float32 in 0..1.</summary>
+    public bool ByteInput => _single.ByteInput;
 
     public OnnxYoloHudDetector(
         string modelPath,
@@ -91,7 +94,7 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
 
         var origin = YoloCropHelper.ComputeCropOrigin(width, height, centerX, centerY);
         _singleOrigin[0] = origin;
-        YoloCropHelper.PackCropNchw(frame, width, origin.Left, origin.Top, _single.Input, batchIndex: 0);
+        _single.Pack(frame, width, origin.Left, origin.Top, batchIndex: 0);
         return Decode(_single, _singleOrigin, width, height);
     }
 
@@ -112,7 +115,7 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
 
         var sweep = SweepRunner(_cachedTiles.Length);
         for (int i = 0; i < _cachedTiles.Length; i++)
-            YoloCropHelper.PackCropNchw(frame, width, _cachedTiles[i].Left, _cachedTiles[i].Top, sweep.Input, i);
+            sweep.Pack(frame, width, _cachedTiles[i].Left, _cachedTiles[i].Top, i);
 
         return Decode(sweep, _cachedTiles, width, height);
     }
@@ -223,8 +226,11 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
         private readonly string[] _inputNames, _outputNames;
         private readonly OrtValue[] _inputs, _outputs;
 
+        private readonly float[]? _floatInput;
+        private readonly byte[]? _byteInput;
+
         public int BatchSize { get; }
-        public float[] Input { get; }
+        public bool ByteInput => _byteInput is not null;
         public float[] Output { get; }
         public long[] OutputShape { get; }
 
@@ -234,9 +240,18 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
             BatchSize = batchSize;
             _inputNames = [session.InputMetadata.Keys.First()];
             _outputNames = [session.OutputMetadata.Keys.First()];
-            Input = new float[batchSize * YoloCropHelper.TileFloats];
             long[] inputShape = [batchSize, 3, YoloCropHelper.CropSize, YoloCropHelper.CropSize];
-            _inputs = [OrtValue.CreateTensorValueFromMemory(Input, inputShape)];
+            int inputLength = batchSize * YoloCropHelper.TileFloats;
+            if (session.InputMetadata[_inputNames[0]].ElementDataType == Microsoft.ML.OnnxRuntime.Tensors.TensorElementType.UInt8)
+            {
+                _byteInput = new byte[inputLength];
+                _inputs = [OrtValue.CreateTensorValueFromMemory(_byteInput, inputShape)];
+            }
+            else
+            {
+                _floatInput = new float[inputLength];
+                _inputs = [OrtValue.CreateTensorValueFromMemory(_floatInput, inputShape)];
+            }
             try
             {
                 // Learn the output layout from one run, then bind a buffer of that shape for every later run.
@@ -253,6 +268,12 @@ public sealed class OnnxYoloHudDetector : INeuralHudDetector
                 _options.Dispose();
                 throw;
             }
+        }
+
+        public void Pack(ReadOnlySpan<int> frame, int width, int left, int top, int batchIndex)
+        {
+            if (_byteInput is not null) YoloCropHelper.PackCropNchw(frame, width, left, top, _byteInput, batchIndex);
+            else YoloCropHelper.PackCropNchw(frame, width, left, top, _floatInput!, batchIndex);
         }
 
         public void Run() => _session.Run(_options, _inputNames, _inputs, _outputNames, _outputs);

@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools" / "hud_detector"))
 sys.path.insert(0, str(ROOT / "tools" / "hud_detector" / "yolo"))
 from data import HEIGHT, WIDTH  # noqa: E402
+from uint8_input import convert_file  # noqa: E402
 from prepare_and_train import CLASS_ID, estimate_bracket_box  # noqa: E402
 from train_native_crop import (  # noqa: E402
     CROP,
@@ -434,6 +435,8 @@ def main() -> None:
     onnx_file = best.export(format="onnx", imgsz=CROP, opset=17, simplify=False, dynamic=True)
     target_onnx = args.out / "hud-yolo11n-crop512-v4.onnx"
     Path(onnx_file).replace(target_onnx)
+    # The agent feeds RGB bytes; the graph scales them by 1/255 exactly as the float export expects.
+    convert_file(target_onnx)
     print(f"Exported dynamic-batch native crop ONNX v4: {target_onnx} ({target_onnx.stat().st_size:,} bytes)", flush=True)
 
 

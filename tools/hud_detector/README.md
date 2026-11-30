@@ -112,7 +112,11 @@ Use `captures/regression/partial-corners-reviewed.csv` for the seven visually re
 
 ## Retraining the YOLO crop model without regressions
 
-The bundled `src/ScCrewmate.Agent/models/hud-yolo11n-crop512.onnx` (SHA-256 `f27ee7de1a68…`) is the output of `yolo/train_native_crop_v2.py`, renamed from `hud-yolo11n-crop512-v2.onnx`. That script trains on two kinds of label:
+The bundled `src/ScCrewmate.Agent/models/hud-yolo11n-crop512.onnx` (SHA-256 `8c293f5c6fca…`) is the output of `yolo/train_native_crop_v4.py`, renamed from `hud-yolo11n-crop512-v4.onnx` and given a uint8 input.
+
+`yolo/uint8_input.py` gives a model that input. The Ultralytics export takes float32 RGB in 0..1. The script adds a cast and a multiply by 1/255 in front of the first layer and changes no weights, so it returns the same detections, bit for bit, on four times smaller input. `train_native_crop_v4.py` runs it after export. For an older export, run `python tools/hud_detector/yolo/uint8_input.py <model.onnx>`. The agent and `curation/gate.py` read the input type and accept either kind of model.
+
+The v2 script trains on two kinds of label:
 
 - **Reviewed labels.** Hand-reviewed points from `captures/hud-detector/comparison/development-labels.csv` (`train` split; `validation` picks the checkpoint).
 - **Pseudo-labels.** Mined from four hard-coded runs by reading each run's `-diag.jsonl`:

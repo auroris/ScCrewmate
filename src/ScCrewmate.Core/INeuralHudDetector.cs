@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 
@@ -109,6 +110,60 @@ public static class YoloCropHelper
         for (int i = 0; i < count; i++)
             starts[i] = (int)Math.Round(i * (span - tile) / (double)(count - 1));
         return starts;
+    }
+
+    /// <summary>
+    /// Packs a native 1:1 512x512 region from packed BGRA/0xAARRGGBB <paramref name="frame"/> into NCHW RGB bytes
+    /// in <paramref name="destination"/> at tile slot <paramref name="batchIndex"/>, for a model that takes uint8 and
+    /// scales by 1/255 itself (see tools/hud_detector/yolo/uint8_input.py).
+    /// </summary>
+    public static void PackCropNchw(ReadOnlySpan<int> frame, int width, int left, int top, Span<byte> destination, int batchIndex)
+    {
+        int tileOffset = batchIndex * TileFloats;
+        var rPlane = destination.Slice(tileOffset, TilePlanePixels);
+        var gPlane = destination.Slice(tileOffset + TilePlanePixels, TilePlanePixels);
+        var bPlane = destination.Slice(tileOffset + 2 * TilePlanePixels, TilePlanePixels);
+
+        for (int y = 0; y < CropSize; y++)
+        {
+            var srcRow = frame.Slice((top + y) * width + left, CropSize);
+            int dstRow = y * CropSize;
+            int x = 0;
+            if (Vector256.IsHardwareAccelerated)
+            {
+                ref uint source = ref Unsafe.As<int, uint>(ref MemoryMarshal.GetReference(srcRow));
+                ref byte red = ref MemoryMarshal.GetReference(rPlane);
+                ref byte green = ref MemoryMarshal.GetReference(gPlane);
+                ref byte blue = ref MemoryMarshal.GetReference(bPlane);
+                // 32 pixels per step: four 8-pixel loads, each channel narrowed to one 32-byte store.
+                for (; x <= CropSize - 32; x += 32)
+                {
+                    var p0 = Vector256.LoadUnsafe(ref source, (nuint)x);
+                    var p1 = Vector256.LoadUnsafe(ref source, (nuint)(x + 8));
+                    var p2 = Vector256.LoadUnsafe(ref source, (nuint)(x + 16));
+                    var p3 = Vector256.LoadUnsafe(ref source, (nuint)(x + 24));
+                    nuint at = (nuint)(dstRow + x);
+                    Channel(p0, p1, p2, p3, 16).StoreUnsafe(ref red, at);
+                    Channel(p0, p1, p2, p3, 8).StoreUnsafe(ref green, at);
+                    Channel(p0, p1, p2, p3, 0).StoreUnsafe(ref blue, at);
+                }
+            }
+            for (; x < CropSize; x++)
+            {
+                int pixel = srcRow[x];
+                rPlane[dstRow + x] = (byte)(pixel >> 16);
+                gPlane[dstRow + x] = (byte)(pixel >> 8);
+                bPlane[dstRow + x] = (byte)pixel;
+            }
+        }
+
+        static Vector256<byte> Channel(Vector256<uint> p0, Vector256<uint> p1, Vector256<uint> p2, Vector256<uint> p3, int shift)
+        {
+            var mask = Vector256.Create(255u);
+            var low = Vector256.Narrow((p0 >> shift) & mask, (p1 >> shift) & mask);
+            var high = Vector256.Narrow((p2 >> shift) & mask, (p3 >> shift) & mask);
+            return Vector256.Narrow(low, high);
+        }
     }
 
     /// <summary>
