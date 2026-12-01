@@ -33,10 +33,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          dotnet build ScCrewmate.slnx -c Debug -p:ContinuousIntegrationBuild=true
+          dotnet build StarCitizen.Crewmate.slnx -c Debug -p:ContinuousIntegrationBuild=true
           if ($LASTEXITCODE -ne 0) { throw 'Debug build failed.' }
-          dotnet build ScCrewmate.slnx -c Release -p:ContinuousIntegrationBuild=true
+          dotnet build StarCitizen.Crewmate.slnx -c Release -p:ContinuousIntegrationBuild=true
           if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
 
       - name: Run unit tests
-        run: dotnet test ScCrewmate.slnx -c Release --no-build --filter "Category!=Fixtures"
+        run: dotnet test StarCitizen.Crewmate.slnx -c Release --no-build --filter "Category!=Fixtures"

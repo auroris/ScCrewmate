@@ -48,7 +48,7 @@ class TrackState:
 
 class TemporalLocalityTracker:
     """
-    Python mirror of ScCrewmate.Core.TargetTrackFilter:
+    Python mirror of StarCitizen.Crewmate.Core.TargetTrackFilter:
     - Motion-predicted locality (alpha-beta filter) with uncertainty growth over dt
     - Nearest-to-predicted disambiguation among multiple YOLO candidates
     - Dual-threshold confidence hysteresis: lower bar inside expected locality (partial occlusion),

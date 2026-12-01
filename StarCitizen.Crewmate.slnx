@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/StarCitizen.Crewmate.Agent/StarCitizen.Crewmate.Agent.csproj" />
+    <Project Path="src/StarCitizen.Crewmate.Core/StarCitizen.Crewmate.Core.csproj" />
+    <Project Path="src/StarCitizen.Crewmate.Telemetry/StarCitizen.Crewmate.Telemetry.csproj" />
+    <Project Path="src/StarCitizen.Crewmate.Windows/StarCitizen.Crewmate.Windows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/StarCitizen.Crewmate.Tests/StarCitizen.Crewmate.Tests.csproj" />
+    <Project Path="tests/StarCitizen.Crewmate.Windows.Tests/StarCitizen.Crewmate.Windows.Tests.csproj" />
+  </Folder>
+</Solution>

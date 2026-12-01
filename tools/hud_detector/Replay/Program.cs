@@ -4,8 +4,8 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using ScCrewmate.Core;
-using ScCrewmate.Windows;
+using StarCitizen.Crewmate.Core;
+using StarCitizen.Crewmate.Windows;
 
 static int Usage()
 {
@@ -158,7 +158,7 @@ internal sealed record Request(string Path, int Frame, string Color, double Elap
 internal sealed record MotionSample(int X, int Y, long Tick);
 internal sealed record MotionCrop(int X, int Y, List<int[]> Corners);
 
-namespace ScCrewmate.Core
+namespace StarCitizen.Crewmate.Core
 {
     internal sealed partial class ShipTargetBox
     {

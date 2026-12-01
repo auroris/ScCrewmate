@@ -6,14 +6,14 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- Compile the live vision sources so the replay can inspect the sight scale and marker center. -->
-    <Compile Include="../../../src/ScCrewmate.Core/TurretHud*.cs" Link="Core/%(Filename)%(Extension)" />
-    <Compile Include="../../../src/ScCrewmate.Core/ShipTargetBox*.cs" Link="Core/%(Filename)%(Extension)" />
-    <Compile Include="../../../src/ScCrewmate.Core/SelectedContactPanel.cs" Link="Core/SelectedContactPanel.cs" />
-    <Compile Include="../../../src/ScCrewmate.Core/TargetTrackFilter.cs" Link="Core/TargetTrackFilter.cs" />
-    <Compile Include="../../../src/ScCrewmate.Core/INeuralHudDetector.cs" Link="Core/INeuralHudDetector.cs" />
-    <Compile Include="../../../src/ScCrewmate.Windows/OnnxYoloHudDetector.cs" Link="Windows/OnnxYoloHudDetector.cs" />
+    <Compile Include="../../../src/StarCitizen.Crewmate.Core/TurretHud*.cs" Link="Core/%(Filename)%(Extension)" />
+    <Compile Include="../../../src/StarCitizen.Crewmate.Core/ShipTargetBox*.cs" Link="Core/%(Filename)%(Extension)" />
+    <Compile Include="../../../src/StarCitizen.Crewmate.Core/SelectedContactPanel.cs" Link="Core/SelectedContactPanel.cs" />
+    <Compile Include="../../../src/StarCitizen.Crewmate.Core/TargetTrackFilter.cs" Link="Core/TargetTrackFilter.cs" />
+    <Compile Include="../../../src/StarCitizen.Crewmate.Core/INeuralHudDetector.cs" Link="Core/INeuralHudDetector.cs" />
+    <Compile Include="../../../src/StarCitizen.Crewmate.Windows/OnnxYoloHudDetector.cs" Link="Windows/OnnxYoloHudDetector.cs" />
     <Using Include="System.IO" />
     <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" />
-    <Content Include="../../../src/ScCrewmate.Agent/models/*.onnx" Link="models/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../../src/StarCitizen.Crewmate.Agent/models/*.onnx" Link="models/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

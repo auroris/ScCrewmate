@@ -27,8 +27,8 @@ ARCHIVE = ROOT / "captures"
 DATASETS = ARCHIVE / "datasets"
 REGRESSION_JSON = ROOT / "tools" / "hud_detector" / "regression_set.json"
 REGRESSION_IMAGES = DATASETS / "regression-set" / "images"
-COMMITTED_MODEL = ROOT / "src" / "ScCrewmate.Agent" / "models" / "hud-yolo11n-crop512.onnx"
-YOLO_THRESHOLDS_SOURCE = ROOT / "src" / "ScCrewmate.Core" / "TurretHud.Yolo.cs"
+COMMITTED_MODEL = ROOT / "src" / "StarCitizen.Crewmate.Agent" / "models" / "hud-yolo11n-crop512.onnx"
+YOLO_THRESHOLDS_SOURCE = ROOT / "src" / "StarCitizen.Crewmate.Core" / "TurretHud.Yolo.cs"
 
 PNG_RE = re.compile(r"^frame-(\d+)-([a-z]+)\.png$")
 # Higher weight = harder or rarer evidence for the detector.

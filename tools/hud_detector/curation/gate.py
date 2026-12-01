@@ -2,7 +2,7 @@
 
 Both models run the 12-tile native 512 x 512 sweep from evaluate_native_crop.py on every frozen frame.
 Each cue takes the most confident detection at the production acquire threshold (read from
-src/ScCrewmate.Core/TurretHud.Yolo.cs), arrows are dropped when brackets pass their threshold (as the
+src/StarCitizen.Crewmate.Core/TurretHud.Yolo.cs), arrows are dropped when brackets pass their threshold (as the
 agent does), and compare.classify scores the point. Results are reported per stratum: source (reviewed or
 pseudo) x cue, then by split, sight scale, marker colour and capture category.
 

@@ -1,8 +1,0 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
-
-  <ItemGroup>
-    <!-- The vectorized HUD passes are checked against their scalar paths. -->
-    <InternalsVisibleTo Include="ScCrewmate.Tests" />
-  </ItemGroup>
-
-</Project>

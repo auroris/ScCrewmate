@@ -60,11 +60,11 @@ jobs:
           dotnet-version: '11.0.x'
 
       - name: Restore solution
-        run: dotnet restore ScCrewmate.slnx
+        run: dotnet restore StarCitizen.Crewmate.slnx
 
       - name: Run unit tests
         if: inputs.test
-        run: dotnet test ScCrewmate.slnx -c Release --filter "Category!=Fixtures"
+        run: dotnet test StarCitizen.Crewmate.slnx -c Release --filter "Category!=Fixtures"
 
       - name: Publish Release and Debug executables side by side
         shell: pwsh
@@ -74,13 +74,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $stage = Join-Path $env:RUNNER_TEMP 'sc-release'
           $debugStage = Join-Path $env:RUNNER_TEMP 'sc-debug'
-          $zipPath = "artifacts/SC-Crewmate-$env:RELEASE_VERSION-win-x64.zip"
+          $zipPath = "artifacts/StarCitizen.Crewmate-$env:RELEASE_VERSION-win-x64.zip"
 
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           foreach ($configuration in 'Release', 'Debug') {
             $destination = if ($configuration -eq 'Release') { $stage } else { $debugStage }
             $symbols = if ($configuration -eq 'Release') { 'none' } else { 'embedded' }
-            dotnet publish src/ScCrewmate.Agent/ScCrewmate.Agent.csproj `
+            dotnet publish src/StarCitizen.Crewmate.Agent/StarCitizen.Crewmate.Agent.csproj `
               -c $configuration -r win-x64 --no-self-contained `
               -p:PublishSingleFile=true -p:DebugType=$symbols `
               -p:ContinuousIntegrationBuild=true -p:Version=$env:RELEASE_VERSION -o $destination
@@ -92,7 +92,7 @@ jobs:
           Copy-Item README.md "$stage/README.md"
 
           # Copy the notices from the versions that supplied the packaged native libraries.
-          $restore = Get-Content src/ScCrewmate.Windows/obj/project.assets.json -Raw | ConvertFrom-Json -AsHashtable
+          $restore = Get-Content src/StarCitizen.Crewmate.Windows/obj/project.assets.json -Raw | ConvertFrom-Json -AsHashtable
           $packageRoot = $restore.project.restore.packagesPath
           foreach ($package in $restore.libraries.Values | Where-Object { $_.path -match '^microsoft\.(ai\.directml|ml\.onnxruntime\.(directml|managed))/' }) {
             if ($package.path -like 'microsoft.ai.directml/*') {
@@ -137,6 +137,6 @@ jobs:
         with:
           versions: ${{ steps.version.outputs.versions }}
           packages: artifacts/packages
-          assets: artifacts/SC-Crewmate-${{ steps.version.outputs.version }}-win-x64.zip
+          assets: artifacts/StarCitizen.Crewmate-${{ steps.version.outputs.version }}-win-x64.zip
           notes: ${{ inputs.notes }}
           dry-run: ${{ inputs.dry-run }}
