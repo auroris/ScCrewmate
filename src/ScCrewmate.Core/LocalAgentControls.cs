@@ -73,7 +73,7 @@ public sealed class LocalAgentControls
     }
 
     private bool DirectedAtGame(KeyEvent key) => key.GameFocusedAtCapture ?? _focused();
-    private bool WalkAllowed() => _walkOutput.IsKeyboard ? _focused() : _keepRunning();
+    private bool WalkAllowed() => !_walkOutput.IsVJoy ? _focused() : _keepRunning();
     private void EndWalk()
     {
         if (!_walking) return;
@@ -134,13 +134,13 @@ public sealed class LocalAgentControls
         }
     }
 
-    public void ChangeOutputs(OutputBindings outputs, Action? save = null)
+    public void ChangeOutputs(OutputBindings outputs, Action? save = null, bool mouseAim = false)
     {
         lock (_sync)
         {
             Disarm();
             save?.Invoke();
-            _gunner.ChangeOutputs(outputs);
+            _gunner.ChangeOutputs(outputs, mouseAim);
             _walkOutput = outputs.WalkForward;
         }
     }

@@ -13,12 +13,16 @@ public readonly record struct TurretSample(TurretSight Sight, double StickX, dou
 /// <summary>The sole owner of the turret axes and fire button. Every press requires a fresh HUD reading.</summary>
 public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> readSight, Func<bool> gameFocused,
     TrackingMode mode = TrackingMode.Production, TurretKeyboardControls? keyboardControls = null,
-    OutputBindings? outputs = null, IKeyboardOutput? keyboard = null, Func<bool>? keyboardFireAllowed = null)
+    OutputBindings? outputs = null, IKeyboardOutput? keyboard = null, Func<bool>? keyboardFireAllowed = null, bool mouseAim = false)
 {
     private readonly Lock _sync = new();
     private readonly TurretController _controller = new();
     private OutputBindings _outputs = outputs ?? ControlBindings.Default.Outputs;
     private readonly ActionOutput _actionOutput = new(joystick, keyboard);
+    private bool _mouseAim = mouseAim;
+    private readonly IMouseOutput? _mouse = keyboard as IMouseOutput;
+    private long? _lastMouseFrame;
+    private double _mouseRemainderX, _mouseRemainderY;
     private bool _track, _autoFire;
     private bool _firing, _followingBrackets;
     private double _x, _y;
@@ -46,11 +50,12 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         }
     }
 
-    internal void ChangeOutputs(OutputBindings outputs)
+    internal void ChangeOutputs(OutputBindings outputs, bool useMouse = false)
     {
         lock (_sync)
         {
             _outputs = outputs;
+            _mouseAim = useMouse;
             keyboardControls?.ChangeOutputs(outputs);
         }
     }
@@ -76,7 +81,7 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         bool active = _track || _autoFire;
         bool wasGreen = _sight.GreenRing;
         bool hadCapture = _sight.CapturedAt.HasValue;
-        bool focused = active && gameFocused();
+        bool focused = active && gameFocused() && (!_mouseAim || (keyboardFireAllowed?.Invoke() ?? true));
         _sight = focused ? readSight() : default;
         // The previous poll must have supplied a fresh frame, so a second missed capture always releases.
         bool singleMiss = _sight.CapturedAt is null && _sight.Ring == AimRing.Unseen && focused && gameFocused();
@@ -92,7 +97,12 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         var state = SteeringState.Neutral;
         if (steer && hasPosition)
         {
-            if (_sight.Cue == TargetCue.DirectionArrow)
+            if (_mouseAim)
+            {
+                (x, y) = MoveMouse();
+                _followingBrackets = _sight.Cue != TargetCue.DirectionArrow;
+            }
+            else if (_sight.Cue == TargetCue.DirectionArrow)
             {
                 _controller.Reset();
                 (x, y) = (_sight.X, _sight.Y);
@@ -124,17 +134,18 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
             _lostTurn = null;
             state = SteeringState.Tracking;
         }
-        else if (steer && holdSteeringThroughMiss)
+        else if (!_mouseAim && steer && holdSteeringThroughMiss)
         {
             (x, y, state) = (_x, _y, SteeringState.HoldingTurn);
         }
-        else if (steer && mode == TrackingMode.Production && _sight.CapturedAt is { } time && (_x != 0 || _y != 0))
+        else if (!_mouseAim && steer && mode == TrackingMode.Production && _sight.CapturedAt is { } time && (_x != 0 || _y != 0))
         {
             (x, y, state) = ContinueLostTurn(time);
         }
         if (state == SteeringState.Neutral) ResetTracking();
         bool keepTrigger = _sight.GreenRing || holdThroughMiss;
-        bool fireChannelAllowed = !_outputs.Fire.IsKeyboard || (keyboardFireAllowed?.Invoke() ?? true);
+        bool fireChannelAllowed = _outputs.Fire.Kind != ActionOutputKind.Unavailable &&
+            (_outputs.Fire.IsVJoy || (keyboardFireAllowed?.Invoke() ?? true));
         bool fire = keepTrigger && _autoFire && fireChannelAllowed;
         Apply(x, y, fire);
         var sample = new TurretSample(_sight, _x, _y == 0 ? 0 : -_y, _firing) { Steering = state };
@@ -162,8 +173,35 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         return (loss.X * scale, loss.Y * scale, SteeringState.Decaying);
     }
 
+    // Mouse motion is consumed once per game frame. A held joystick deflection is not.
+    private (double X, double Y) MoveMouse()
+    {
+        if (_sight.CapturedAt is not { } now || _lastMouseFrame == now) return (0, 0);
+        double dt = _lastMouseFrame is { } previous
+            ? Math.Clamp(Stopwatch.GetElapsedTime(previous, now).TotalSeconds, 0, 0.05)
+            : 1.0 / 60;
+        _lastMouseFrame = now;
+        var error = _sight.TargetOffset ?? _sight.AimOffset;
+        double x = error?.X ?? _sight.X * 120;
+        double y = error?.Y ?? _sight.Y * 120;
+        // Use the HUD error directly, with bounded travel and a small dead zone for jitter.
+        int Step(double pixels, ref double remainder)
+        {
+            double travel = Math.Abs(pixels) <= 2 ? 0 : Math.Clamp(pixels * 12, -900, 900) * dt + remainder;
+            int step = (int)Math.Round(travel);
+            remainder = travel - step;
+            return step;
+        }
+        int dx = Step(x, ref _mouseRemainderX), dy = Step(y, ref _mouseRemainderY);
+        if ((dx != 0 || dy != 0) && (keyboardFireAllowed?.Invoke() ?? true))
+            (_mouse ?? throw new InvalidOperationException("Mouse input is unavailable.")).MoveRelative(dx, dy);
+        return (Math.Clamp(x / 120, -1, 1), Math.Clamp(y / 120, -1, 1));
+    }
+
     private void ResetTracking()
     {
+        _lastMouseFrame = null;
+        _mouseRemainderX = _mouseRemainderY = 0;
         _followingBrackets = false;
         _lostTurn = null;
         _greenFadedAt = null;
@@ -175,14 +213,14 @@ public sealed class TurretGunner(IJoystickOutput joystick, Func<TurretSight> rea
         if (_firing && !fire) SetFire(false);
         if (x != _x)
         {
-            joystick.SetAxis(_outputs.TurretYaw.Axis, _outputs.TurretYaw.Apply(x));
+            if (!_mouseAim) joystick.SetAxis(_outputs.TurretYaw.Axis, _outputs.TurretYaw.Apply(x));
             _x = x;
         }
         if (y != _y)
         {
             // Screen Y increases downward. Positive turret pitch raises the sight.
             double pitch = y == 0 ? 0 : -y;
-            joystick.SetAxis(_outputs.TurretPitch.Axis, _outputs.TurretPitch.Apply(pitch));
+            if (!_mouseAim) joystick.SetAxis(_outputs.TurretPitch.Axis, _outputs.TurretPitch.Apply(pitch));
             _y = y;
         }
         if (!_firing && fire) SetFire(true);

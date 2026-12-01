@@ -4,10 +4,12 @@ SC Crewmate operates a Star Citizen turret on a second Windows PC while you fly 
 
 ## Set up the second PC
 
-1. Install the [.NET 11 Desktop Runtime for Windows x64](https://dotnet.microsoft.com/en-us/download/dotnet/11.0) and [vJoy](https://github.com/BrunnerInnovation/vJoy/releases/tag/v2.2.2.0).
-2. In **Configure vJoy**, choose an unused device number and enable the X and Y axes and button 1.
-3. Download the Windows x64 ZIP from [SC Crewmate releases](https://github.com/auroris/ScCrewmate/releases). Extract the entire ZIP into one folder, run `crewmate.exe`, and select the same vJoy device number.
-4. Open Star Citizen’s advanced **Joystick / HOTAS** bindings. In SC Crewmate, open **3 Bind in game** and set **Input delay** to **3 seconds** so you have time to switch to the game. Click each control, then select the corresponding game binding during the countdown.
+1. Install the [.NET 11 Desktop Runtime for Windows x64](https://dotnet.microsoft.com/en-us/download/dotnet/11.0), extract the entire [Windows x64 ZIP](https://github.com/auroris/ScCrewmate/releases), and run `crewmate.exe`.
+2. For mouse and keyboard play, start Star Citizen and keep it focused. SC Crewmate uses relative mouse movement when either turret axis is unavailable. With default bindings, an unavailable fire button falls back to left mouse and an unavailable walking axis falls back to **W**. Available joystick controls and configured keyboard bindings still work.
+3. For joystick play, click **Enable vJoy** before starting Star Citizen. Approve the Windows elevation prompt. On first use this launches the bundled, signed [vJoy 2.2.2.0 installer](https://github.com/BrunnerInnovation/vJoy/releases/tag/v2.2.2.0). If the device is installed and disabled, this enables it. Star Citizen discovers joystick devices at startup.
+4. In **Configure vJoy**, enable X, Y and button 1 on an unused joystick number. SC Crewmate uses your saved number or defaults to 1. **Change device…** selects another. Open Star Citizen’s advanced **Joystick / HOTAS** bindings. In SC Crewmate, open **3 Bind in game**, set **Input delay** to **3 seconds**, click the control, then select the corresponding game binding during the countdown.
+
+After playing, **Disable vJoy** requests elevation to turn off the Windows device for all applications. The signed package stays installed. Changing devices stops active controls. Use the hotkeys to start them again.
 
 | Default vJoy control | Star Citizen binding |
 |---|---|

@@ -11,20 +11,60 @@ public sealed class VJoyConnection : IJoystickOutput, IDisposable
     private int _buttons;
     private readonly Lock _sync = new();
     private volatile bool _disposed;
-    private volatile VJoyDevice _device;
+    private volatile VJoyDevice? _device;
+    private readonly Func<bool>? _driverEnabled;
+    private bool _paused;
+    public uint Id => _id;
+    public VJoyDevice? Current => _device is { Failure: null, Disconnected.IsCompleted: false } device ? device : null;
+
+    // In automatic mode the controls use whichever capabilities the selected device provides.
+    public VJoyConnection(uint id) : this(new VJoyInterface(), id, [], 0,
+        () => VJoyDriver.Inspect().Any(node => !node.Disabled)) { }
 
     public VJoyConnection(uint id, IReadOnlyList<JoystickAxis> axes, int buttons)
         : this(new VJoyInterface(), id, axes, buttons) { }
 
-    internal VJoyConnection(IVJoyInterface api, uint id, IReadOnlyList<JoystickAxis> axes, int buttons)
+    internal VJoyConnection(IVJoyInterface api, uint id, IReadOnlyList<JoystickAxis> axes, int buttons, Func<bool>? driverEnabled = null)
     {
         (_api, _id, _axes, _buttons) = (api, id, axes, buttons);
-        _device = Open();
+        _driverEnabled = driverEnabled;
+        if (driverEnabled is not null) TryOpen();
+        else _device = Open();
     }
 
     // A binding pulse stays with the device on which its countdown started.
-    public VJoyDevice Device => _device;
-    public bool Connected => _device.Failure is null && !_disposed;
+    public VJoyDevice Device => _device ?? throw new InvalidOperationException("No vJoy device is connected.");
+    public bool Connected => Current is not null && !_disposed;
+
+    public void PauseAcquisition()
+    {
+        lock (_sync)
+        {
+            _paused = true;
+            var device = _device;
+            _device = null;
+            device?.Dispose();
+        }
+    }
+
+    public void ResumeAcquisition()
+    {
+        lock (_sync)
+        {
+            _paused = false;
+            if (!_disposed && Current is null) TryOpen();
+        }
+    }
+
+    private void TryOpen()
+    {
+        try { _device = Open(); }
+        catch (Exception error) when (Unavailable(error)) { _device = null; }
+    }
+
+    private static bool Unavailable(Exception error) =>
+        error is InvalidOperationException or IOException or System.Runtime.InteropServices.ExternalException
+            or BadImageFormatException or EntryPointNotFoundException;
 
     public void SaveMapping(ControlBindings profile, string path, bool debug)
     {
@@ -32,31 +72,35 @@ public sealed class VJoyConnection : IJoystickOutput, IDisposable
         {
             var axes = profile.RequiredVJoyAxes();
             int buttons = profile.RequiredVJoyButtonCount();
-            if (!Connected || axes.Except(_device.Axes).Any() || buttons > _device.ButtonCount)
+            if (_driverEnabled is null && (Current is not { } device || axes.Except(device.Axes).Any() || buttons > device.ButtonCount))
                 throw new InvalidOperationException($"Check the axes and buttons available on vJoy device {_id}.");
             profile.SaveOutputs(path, debug);
-            _axes = axes;
-            _buttons = buttons;
+            if (_driverEnabled is null) (_axes, _buttons) = (axes, buttons);
         }
     }
 
-    private VJoyDevice Open() => new(_api, _id, _axes, _buttons);
+    private VJoyDevice Open()
+    {
+        if (_driverEnabled?.Invoke() == false)
+            throw new InvalidOperationException("vJoy is disabled or not installed.");
+        return new(_api, _id, _axes, _buttons);
+    }
 
     // Once a session has failed, its neutral report has already been attempted.
     // Let controllers clear their held-output state without issuing another release.
     public void SetAxis(JoystickAxis axis, double value)
     {
-        var device = _device;
-        if (value != 0 || device.Failure is null) device.SetAxis(axis, value);
+        if (Current is { } device) device.SetAxis(axis, value);
+        else if (value != 0) throw new VJoyOutputException("vJoy disconnected.");
     }
 
     public void SetButton(int button, bool pressed)
     {
-        var device = _device;
-        if (pressed || device.Failure is null) device.SetButton(button, pressed);
+        if (Current is { } device) device.SetButton(button, pressed);
+        else if (pressed) throw new VJoyOutputException("vJoy disconnected.");
     }
 
-    public void Reset() => _device.Reset();
+    public void Reset() => Current?.Reset();
 
     public Task MonitorAsync(Action suspend, Action resume, Action<string> report, CancellationToken stop) =>
         MonitorAsync(suspend, resume, report, stop, Task.Delay, TimeSpan.FromSeconds(2));
@@ -69,13 +113,13 @@ public sealed class VJoyConnection : IJoystickOutput, IDisposable
             while (!_disposed && !stop.IsCancellationRequested)
             {
                 var device = _device;
-                await device.WaitForDisconnectAsync(ownershipInterval, stop).ConfigureAwait(false);
+                if (device is not null) await device.WaitForDisconnectAsync(ownershipInterval, stop).ConfigureAwait(false);
                 stop.ThrowIfCancellationRequested();
                 if (_disposed) return;
-                suspend();
+                if (device is not null) suspend();
                 string waiting = $"Waiting for vJoy device {_id}.";
-                string? lastReason = device.Failure;
-                report($"{waiting} {lastReason}");
+                string? lastReason = device?.Failure;
+                if (lastReason is not null) report($"{waiting} {lastReason}");
                 int seconds = 1;
                 while (true)
                 {
@@ -85,7 +129,8 @@ public sealed class VJoyConnection : IJoystickOutput, IDisposable
                         lock (_sync)
                         {
                             if (_disposed || stop.IsCancellationRequested) return;
-                            var replacement = Open();
+                            if (_paused) continue;
+                            var replacement = Current ?? Open();
                             if (stop.IsCancellationRequested)
                             {
                                 replacement.Dispose();
@@ -94,7 +139,7 @@ public sealed class VJoyConnection : IJoystickOutput, IDisposable
                             _device = replacement;
                         }
                     }
-                    catch (Exception error) when (error is InvalidOperationException or IOException or System.Runtime.InteropServices.ExternalException)
+                    catch (Exception error) when (Unavailable(error))
                     {
                         if (error.Message != lastReason) report($"{waiting} {error.Message}");
                         lastReason = error.Message;
@@ -116,7 +161,7 @@ public sealed class VJoyConnection : IJoystickOutput, IDisposable
         lock (_sync)
         {
             _disposed = true;
-            _device.Dispose();
+            _device?.Dispose();
         }
     }
 }

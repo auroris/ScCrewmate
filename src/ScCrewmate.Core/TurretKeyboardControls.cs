@@ -44,7 +44,8 @@ public sealed class TurretKeyboardControls(IKeyboardOutput keyboard, Func<bool> 
             ? LastCycleReason
             : UnreachableReason.None;
 
-    private bool CanSend(ActionBinding binding) => binding.IsKeyboard ? gameAcceptsKeys() : _vjoyAllowed();
+    private bool CanSend(ActionBinding binding) => binding.Kind != ActionOutputKind.Unavailable &&
+        (binding.IsVJoy ? _vjoyAllowed() : gameAcceptsKeys());
 
     public void Update(TurretSample sample)
     {

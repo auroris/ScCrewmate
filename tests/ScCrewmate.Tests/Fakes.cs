@@ -2,9 +2,13 @@ using ScCrewmate.Core;
 
 namespace ScCrewmate.Tests;
 
-internal sealed class FakeKeyboard : IKeyboardOutput
+internal sealed class FakeKeyboard : IKeyboardOutput, IMouseOutput
 {
     public List<string> Events { get; } = [];
+
+    public List<(int X, int Y)> Moves { get; } = [];
+    public void MoveRelative(int dx, int dy) => Moves.Add((dx, dy));
+    public void SetLeftButton(bool pressed) => Events.Add(pressed ? "left down" : "left up");
 
     public void KeyDown(ushort scanCode) => Events.Add($"down {scanCode:X2}");
 

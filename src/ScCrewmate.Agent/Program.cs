@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using System.Windows;
 using ScCrewmate.Core;
 using ScCrewmate.Windows;
@@ -52,7 +51,7 @@ internal static class Program
         var gameWindow = WindowMatcher.Parse(options.Get("game-window", "Star Citizen"));
         if (options.Get("controls", "vjoy").ToLowerInvariant() != "vjoy")
         {
-            return Fail("Local walking and turret controls require vJoy. Use --controls vjoy or omit the option.");
+            return Fail("Use --controls vjoy or omit the option for automatic input selection.");
         }
 
         string? requestedControlsFile = options.Get("controls-file");
@@ -91,21 +90,13 @@ internal static class Program
         }
 
         int? deviceId = null;
-        bool commandLineDevice = options.Get("vjoy-device") is not null;
-        if (commandLineDevice)
+        if (options.Get("vjoy-device") is { } requestedDevice)
         {
-            if (!int.TryParse(options.Get("vjoy-device"), out int number) || number is < 1 or > 16)
+            if (!int.TryParse(requestedDevice, out int number) || number is < 1 or > 16)
                 return Fail("Choose a --vjoy-device number from 1 to 16.");
             deviceId = number;
         }
-        else deviceId = DevicePicker.Saved();
-        bool remember = false;
-        if (deviceId is null)
-        {
-            deviceId = DevicePicker.Choose();
-            if (deviceId is null) return 0;
-            remember = true;
-        }
+        else deviceId = DevicePicker.Saved() ?? 1;
         controlsFilePath ??= Path.Combine(AppContext.BaseDirectory, "controls.json");
 
         TargetMarkerColor? targetColor = null;
@@ -183,25 +174,9 @@ internal static class Program
 
         while (deviceId is { } selected)
         {
-            VJoyConnection joystick;
-            try
-            {
-                joystick = new VJoyConnection((uint)selected, controls.RequiredVJoyAxes(), controls.RequiredVJoyButtonCount());
-            }
-            catch (Exception error) when (error is InvalidOperationException or IOException or ArgumentException or ExternalException)
-            {
-                if (commandLineDevice) return Fail(error.Message);
-                deviceId = DevicePicker.Choose((uint)selected, reason: error.Message);
-                remember = true;
-                continue;
-            }
-            using (joystick)
-            {
-                if (remember) DevicePicker.Remember(selected);
-                deviceId = RunControls(joystick);
-                remember = true;
-                commandLineDevice = false;
-            }
+            using var joystick = new VJoyConnection((uint)selected);
+            deviceId = RunControls(joystick);
+            if (deviceId is { } next) DevicePicker.Remember(next);
         }
         return 0;
 
@@ -227,15 +202,22 @@ internal static class Program
             using var capture = new TurretCapture(gameWindow, targetColor, neuralDetector, detectionMode);
             using var shutdown = new CancellationTokenSource();
             using var hook = new KeyboardHook(monitorControlActivity: true, gameWindow: gameWindow);
-            var keyboard = new SendInputKeyboard();
-            bool KeyboardOutputAllowed() => joystick.Connected && GameFocused();
+            var keyboard = new SendInputKeyboard(GameFocused);
+            var routingLock = new Lock();
+            static (OutputBindings Outputs, bool MouseAim) Resolve(OutputBindings profile, VJoyDevice? device)
+            {
+                var axes = device?.Axes ?? Array.Empty<JoystickAxis>();
+                return (profile.WithFallbacks(axes, device?.ButtonCount ?? 0), !profile.HasAimAxes(axes));
+            }
+            var routedDevice = joystick.Current;
+            var initial = Resolve(controls.Outputs, routedDevice);
             // Keyboard outputs require game focus; vJoy outputs work whenever Star Citizen is visible.
             var turretKeys = new TurretKeyboardControls(
                 keyboard,
                 hook.ReadControlActivity,
-                KeyboardOutputAllowed,
+                GameFocused,
                 joystick: joystick,
-                outputs: controls.Outputs,
+                outputs: initial.Outputs,
                 vjoyOutputAllowed: GameWindowVisible);
             var gunner = new TurretGunner(
                 joystick,
@@ -243,18 +225,18 @@ internal static class Program
                 GameWindowVisible,
                 trackingMode,
                 turretKeys,
-                controls.Outputs,
+                initial.Outputs,
                 keyboard,
-                KeyboardOutputAllowed);
+                GameFocused,
+                initial.MouseAim);
             // Hotkeys require Star Citizen focus, while vJoy autorun stays active as long as the game window is open.
             var local = new LocalAgentControls(
                 joystick,
                 gunner,
                 GameFocused,
                 keepRunning: GameWindowOpen,
-                bindings: controls,
-                keyboard: keyboard,
-                connected: () => joystick.Connected);
+                bindings: controls with { Outputs = initial.Outputs },
+                keyboard: keyboard);
 
             string trackingStatus = "waiting for selected target";
             string diagnostics = "";
@@ -273,16 +255,12 @@ internal static class Program
             TrackingLossScreenshots? screenshots = null;
 #endif
 
-            var window = new OperatorWindow(joystick, controls, bindMode, diagnostics, Activity, local, () => screenshots?.StopBurst(), Save);
+            var window = new OperatorWindow(joystick, controls, bindMode, diagnostics, Activity, local, () => screenshots?.StopBurst(), Save, ChangeDriverAsync);
             capture.NeuralDetectorFailed += error => window.Report($"HUD detection switched to rules: {error.Message}");
             hook.KeyChanged += local.OnKey;
             hook.HandlerFailed += OnLocalError;
             AppDomain.CurrentDomain.UnhandledException += OnUnhandled;
-            var monitoring = Task.Run(() => joystick.MonitorAsync(() =>
-            {
-                try { local.Suspend(); screenshots?.StopBurst(); }
-                finally { ReleaseOutputsNow(); }
-            }, local.Resume, window.Report, shutdown.Token));
+            var monitoring = Task.Run(() => joystick.MonitorAsync(RefreshInputs, RefreshInputs, window.Report, shutdown.Token));
             var polling = Task.Run(() => ReadTurretAsync(gunner, screenshots, shutdown.Token));
             _ = CloseOnFailureAsync();
             try
@@ -330,10 +308,45 @@ internal static class Program
 
             ControlBindings Save(OutputBindings outputs)
             {
-                var updated = controls with { Outputs = outputs };
-                local.ChangeOutputs(outputs, () => joystick.SaveMapping(updated, controlsFilePath, DiagnosticsBuild));
-                controls = updated;
-                return controls;
+                lock (routingLock)
+                {
+                    var updated = controls with { Outputs = outputs };
+                    var device = joystick.Current;
+                    var route = Resolve(outputs, device);
+                    local.ChangeOutputs(route.Outputs, () => joystick.SaveMapping(updated, controlsFilePath, DiagnosticsBuild), route.MouseAim);
+                    routedDevice = device;
+                    return controls = updated;
+                }
+            }
+
+            void RefreshInputs()
+            {
+                lock (routingLock)
+                {
+                    var device = joystick.Current;
+                    if (ReferenceEquals(device, routedDevice)) return;
+                    var route = Resolve(controls.Outputs, device);
+                    local.ChangeOutputs(route.Outputs, mouseAim: route.MouseAim);
+                    routedDevice = device;
+                    screenshots?.StopBurst();
+                }
+            }
+
+            async Task<string> ChangeDriverAsync(VJoyDriverAction action)
+            {
+                try
+                {
+                    local.SetChoosingDevice(true);
+                    screenshots?.StopBurst();
+                    joystick.PauseAcquisition();
+                    RefreshInputs();
+                    return await Task.Run(() => VJoyDriver.ChangeAsync(action));
+                }
+                finally
+                {
+                    try { joystick.ResumeAcquisition(); RefreshInputs(); }
+                    finally { local.SetChoosingDevice(false); }
+                }
             }
 
             void OnLocalError(Exception error)
@@ -350,6 +363,7 @@ internal static class Program
 
             void ReleaseOutputsNow()
             {
+                try { local.Disarm(); } catch (Exception) { }
                 try { joystick.Reset(); } catch (Exception) { }
                 foreach (var scanCode in controls.KeyboardScanCodes())
                 {
@@ -393,16 +407,6 @@ internal static class Program
 #endif
                     while (await timer.WaitForNextTickAsync(stop))
                     {
-                        if (!joystick.Connected)
-                        {
-                            if (gunnerWasActive)
-                            {
-                                capture.Stop();
-                                diagnosticScreenshots?.ResetTracking();
-                                gunnerWasActive = false;
-                            }
-                            continue;
-                        }
                         TurretSample sample;
                         bool gunnerActive = local.GunnerEnabled;
                         if (gunnerWasActive && !gunnerActive) diagnosticScreenshots?.ResetTracking();

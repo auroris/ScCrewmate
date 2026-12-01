@@ -17,6 +17,85 @@ public class TurretGunnerTests
     }
 
     [Fact]
+    public void MouseFallbackConsumesEachFreshFrameOnceAndReleasesOnFocusLoss()
+    {
+        var input = new FakeKeyboard();
+        bool focused = true;
+        var outputs = new OutputBindings().WithFallbacks([], 0);
+        var gunner = new TurretGunner(_joystick, () => _frame, () => true, outputs: outputs,
+            keyboard: input, keyboardFireAllowed: () => focused, mouseAim: true);
+        gunner.SetModes(true, true);
+        _frame = new(TargetCue.Brackets, 0, 0, AimRing.Green)
+        {
+            TargetOffset = (40, -20), CapturedAt = System.Diagnostics.Stopwatch.GetTimestamp()
+        };
+        gunner.Update();
+        gunner.Update();
+        var (dx, dy) = Assert.Single(input.Moves);
+        Assert.True(dx > 0 && dy < 0);
+        _frame = _frame with { CapturedAt = _frame.CapturedAt + System.Diagnostics.Stopwatch.Frequency / 60 };
+        gunner.Update();
+        Assert.Equal(2, input.Moves.Count);
+        focused = false;
+        Assert.False(gunner.Update().Firing);
+        Assert.Equal(["left down", "left up"], input.Events);
+        Assert.Empty(_joystick.Events);
+    }
+
+    [Fact]
+    public void PartialJoystickKeepsItsAvailableButtonAndKeyboardBindings()
+    {
+        var profile = new OutputBindings { TargetHostile = ActionBinding.Keyboard(ScanCodes.W, "W") };
+        JoystickAxis[] axes = [JoystickAxis.X];
+        var effective = profile.WithFallbacks(axes, 1);
+        Assert.False(profile.HasAimAxes(axes));
+        Assert.Equal(profile.Fire, effective.Fire);
+        Assert.Equal(profile.TargetHostile, effective.TargetHostile);
+        Assert.Equal(ActionBinding.Keyboard(ScanCodes.W, "W"), effective.WalkForward);
+        Assert.Equal(profile, profile.WithFallbacks([JoystickAxis.X, JoystickAxis.Y], 1));
+    }
+
+    [Fact]
+    public void UnavailableRecenterCannotPressThePlayersCustomFireKey()
+    {
+        var profile = new OutputBindings
+        {
+            Fire = ActionBinding.Keyboard(ScanCodes.C, "C"),
+            RecenterTurret = ActionBinding.VJoyButton(2)
+        };
+        var effective = profile.WithFallbacks([], 0);
+        Assert.Equal(profile.Fire, effective.Fire);
+        Assert.Equal(ActionOutputKind.Unavailable, effective.RecenterTurret.Kind);
+    }
+
+    [Fact]
+    public void WalkingWithoutVJoyReleasesWOnAltTabAndWhenSwitchingDevices()
+    {
+        bool focused = true;
+        var input = new FakeKeyboard();
+        var profile = ControlBindings.Default with { Outputs = new OutputBindings().WithFallbacks([], 0) };
+        var gunner = new TurretGunner(_joystick, () => default, () => true, outputs: profile.Outputs,
+            keyboard: input, mouseAim: true);
+        var local = new LocalAgentControls(_joystick, gunner, () => focused, () => true, profile, input);
+        void Walk()
+        {
+            local.OnKey(new(VirtualKeys.Up, true));
+            local.OnKey(new(VirtualKeys.Up, false));
+            Assert.True(local.Walking);
+        }
+        Walk();
+        focused = false;
+        local.Tick();
+        Assert.False(local.Walking);
+        focused = true;
+        Walk();
+        local.ChangeOutputs(ControlBindings.Default.Outputs);
+        Assert.False(local.Walking);
+        Assert.Equal(["down 11", "up 11", "down 11", "up 11"], input.Events);
+        Assert.Empty(_joystick.Events);
+    }
+
+    [Fact]
     public void GreenHoldsThroughOneMissAndIdleReleasesImmediately()
     {
         _gunner.SetModes(track: false, autoFire: true);

@@ -16,6 +16,7 @@
     <InternalsVisibleTo Include="ScCrewmate.Windows.Tests" />
     <ProjectReference Include="..\ScCrewmate.Core\ScCrewmate.Core.csproj" />
     <ProjectReference Include="..\ScCrewmate.Windows\ScCrewmate.Windows.csproj" />
+    <Content Include="vjoy\vJoySetup_v2.2.2.0_Win10_Win11.exe;vjoy\LICENSE.txt" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="models\hud-yolo11n-crop512.onnx;models\LICENSE-AGPL-3.0.txt">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>

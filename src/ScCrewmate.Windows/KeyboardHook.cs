@@ -17,6 +17,7 @@ public sealed class KeyboardHook : IDisposable
     private const int WM_SYSKEYDOWN = 0x0104;
     private const uint WM_QUIT = 0x0012;
     private const uint LLKHF_INJECTED = 0x10;
+    private const uint LLMHF_INJECTED = 0x01;
 
     private readonly WindowMatcher? _gameWindow;
     private readonly Channel<(KeyEvent Key, nint Window)> _events =
@@ -136,13 +137,16 @@ public sealed class KeyboardHook : IDisposable
     {
         if (code >= 0)
         {
+            var mouse = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(data);
+            if ((mouse.flags & LLMHF_INJECTED) != 0 && mouse.dwExtraInfo == SendInputKeyboard.EventTag)
+                return CallNextHookEx(0, code, message, data);
             // Button messages use adjacent down/up pairs. XBUTTON1/2 share a message.
             int button = message switch
             {
                 0x0201 or 0x0202 => 1,
                 0x0204 or 0x0205 => 2,
                 0x0207 or 0x0208 => 4,
-                0x020B or 0x020C => (Marshal.ReadInt32(data, 8) >> 16) == 1 ? 5 : 6,
+                0x020B or 0x020C => (mouse.mouseData >> 16) == 1 ? 5 : 6,
                 _ => 0,
             };
             if (button != 0) RecordButton(button, message is 0x0201 or 0x0204 or 0x0207 or 0x020B);
@@ -180,6 +184,14 @@ public sealed class KeyboardHook : IDisposable
     }
 
     private delegate nint HookProc(int code, nint wParam, nint lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MSLLHOOKSTRUCT
+    {
+        public int x, y;
+        public uint mouseData, flags, time;
+        public nuint dwExtraInfo;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct KBDLLHOOKSTRUCT

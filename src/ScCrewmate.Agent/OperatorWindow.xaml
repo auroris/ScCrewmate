@@ -72,7 +72,11 @@
             <Grid.ColumnDefinitions><ColumnDefinition Width="184"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
             <Border Background="#14232F" BorderBrush="#314451" BorderThickness="0,0,1,0" Padding="12,19">
                 <DockPanel>
-                    <Button DockPanel.Dock="Bottom" Content="Change device…" Click="ChangeDevice" Margin="2,0"/>
+                    <StackPanel DockPanel.Dock="Bottom" x:Name="DeviceActions">
+                        <Button x:Name="EnableVJoy" Content="Enable vJoy" Click="EnableDriver" Margin="2,3"/>
+                        <Button x:Name="DisableVJoy" Content="Disable vJoy" Click="DisableDriver" Margin="2,3"/>
+                        <Button Content="Change device…" Click="ChangeDevice" Margin="2,3"/>
+                    </StackPanel>
                     <ListBox x:Name="Pages" SelectionChanged="PageChanged" BorderThickness="0" Background="Transparent"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled" VerticalAlignment="Top">
                         <ListBoxItem Content="1    Hotkeys"/><ListBoxItem Content="2    Map controls"/><ListBoxItem Content="3    Bind in game"/>
@@ -95,6 +99,7 @@
                     <StackPanel x:Name="Mapping" Visibility="Collapsed">
                         <TextBlock Text="Map controls" Style="{StaticResource Heading}"/>
                         <TextBlock Text="Choose what your crewmate sends for each game action." Style="{StaticResource Intro}"/>
+                        <TextBlock x:Name="ActiveBindings" TextWrapping="Wrap" Margin="0,0,0,10"/>
                         <Border Style="{StaticResource Panel}"><StackPanel x:Name="MappingRows"/></Border>
                         <DockPanel Margin="0,16,0,0"><Button DockPanel.Dock="Left" x:Name="SaveButton" Content="Save mapping" Click="SaveMapping"
                             Background="#79E1C1" Foreground="#102724" FontWeight="SemiBold"/>
@@ -130,7 +135,11 @@
             </ScrollViewer>
         </Grid>
         <Border Grid.Row="2" Background="#14232F" BorderBrush="#314451" BorderThickness="0,1,0,0" Padding="18,9">
-            <TextBlock x:Name="Notice" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
+            <StackPanel>
+                <TextBlock x:Name="DriverWarning" Text="Enable vJoy before starting Star Citizen if you intend to use it."
+                           Visibility="Collapsed" TextWrapping="Wrap" Foreground="{StaticResource Accent}"/>
+                <TextBlock x:Name="Notice" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
+            </StackPanel>
         </Border>
     </Grid>
 </Window>

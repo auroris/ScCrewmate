@@ -15,11 +15,55 @@ public sealed class OperatorWindowTests
     [InlineData(false)]
     [InlineData(true)]
     public Task PagesUseSelectedDeviceAndPersistLiveMapping(bool startBinding)
+        => OnUiThread(() => ExerciseWindow(startBinding));
+
+    [Fact]
+    public Task DisabledWarningSurvivesCanceledElevationAndClearsOnlyAfterEnable() => OnUiThread(() =>
+    {
+        bool disabled = true;
+        bool cancel = true;
+        int requests = 0;
+        var profile = ControlBindings.Default;
+        using var device = new VJoyConnection(new VJoyDeviceTests.FakeVJoy(), 1, [], 0, () => false);
+        var local = new LocalAgentControls(device, new TurretGunner(device, () => default, () => false), () => false);
+        var window = new OperatorWindow(device, profile, false, "", () => "", local, () => { }, _ => profile, action =>
+        {
+            Assert.Equal(VJoyDriverAction.Enable, action);
+            requests++;
+            if (cancel) throw new System.ComponentModel.Win32Exception(1223);
+            disabled = false;
+            return Task.FromResult("vJoy enabled.");
+        }, () => [new("vJoy", disabled)]);
+        try
+        {
+            var warning = (TextBlock)window.FindName("DriverWarning");
+            var enable = (Button)window.FindName("EnableVJoy");
+            var disable = (Button)window.FindName("DisableVJoy");
+            Assert.Equal("Enable vJoy before starting Star Citizen if you intend to use it.", warning.Text);
+            Assert.Equal(Visibility.Visible, warning.Visibility);
+            Assert.Contains("mouse", ((TextBlock)window.FindName("DeviceName")).Text);
+            Assert.True(enable.IsEnabled);
+            Assert.False(disable.IsEnabled);
+            Assert.Equal(0, requests);
+            enable.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            Assert.Equal(Visibility.Visible, warning.Visibility);
+            Assert.Contains("canceled", ((TextBlock)window.FindName("Notice")).Text);
+            cancel = false;
+            enable.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            Assert.Equal(Visibility.Collapsed, warning.Visibility);
+            Assert.True(disable.IsEnabled);
+            Assert.False(enable.IsEnabled);
+            Assert.Equal(2, requests);
+        }
+        finally { window.Close(); }
+    });
+
+    private static Task OnUiThread(Action test)
     {
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
-            try { ExerciseWindow(startBinding); done.SetResult(); }
+            try { test(); done.SetResult(); }
             catch (Exception error) { done.SetException(error); }
             finally { Dispatcher.CurrentDispatcher.InvokeShutdown(); }
         });

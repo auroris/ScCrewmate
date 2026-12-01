@@ -5,18 +5,41 @@ using ScCrewmate.Core;
 namespace ScCrewmate.Windows;
 
 /// <summary>
-/// Presses and releases keys through the Windows <c>SendInput</c> function. The keys go to
-/// whichever window has focus, and Windows marks them as injected.
+/// Sends scan codes, relative mouse motion and left-button events through Windows SendInput.
 /// </summary>
-public sealed class SendInputKeyboard : IKeyboardOutput
+public sealed class SendInputKeyboard(Func<bool>? gameFocused = null) : IKeyboardOutput, IMouseOutput
 {
     internal static readonly nuint EventTag = 0x53430000u ^ (uint)Environment.ProcessId;
     private const uint INPUT_KEYBOARD = 1;
+    private const uint MOUSEEVENTF_MOVE = 0x0001, MOUSEEVENTF_LEFTDOWN = 0x0002, MOUSEEVENTF_LEFTUP = 0x0004;
     private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_SCANCODE = 0x0008;
 
-    public void KeyDown(ushort scanCode) => Send(scanCode, KEYEVENTF_SCANCODE);
+    public void KeyDown(ushort scanCode)
+    {
+        if (gameFocused?.Invoke() != false) Send(scanCode, KEYEVENTF_SCANCODE);
+    }
+
+    public void MoveRelative(int dx, int dy)
+    {
+        if (gameFocused?.Invoke() != false) MouseEvent(MOUSEEVENTF_MOVE, dx, dy);
+    }
+
+    public void SetLeftButton(bool pressed)
+    {
+        if (!pressed || gameFocused?.Invoke() != false) MouseEvent(pressed ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP, 0, 0);
+    }
+
+    private static void MouseEvent(uint flags, int dx, int dy)
+    {
+        var input = new INPUT
+        {
+            data = new InputUnion { mouse = new MOUSEINPUT { dx = dx, dy = dy, dwFlags = flags, dwExtraInfo = EventTag } },
+        };
+        if (SendInput(1, [input], Marshal.SizeOf<INPUT>()) != 1)
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), "Windows rejected the mouse event.");
+    }
 
     public void KeyUp(ushort scanCode) => Send(scanCode, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP);
 

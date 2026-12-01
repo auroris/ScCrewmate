@@ -11,6 +11,8 @@ public enum ActionOutputKind
     VJoyButton,
     VJoyAxis,
     Keyboard,
+    MouseLeft,
+    Unavailable,
 }
 
 /// <summary>
@@ -72,6 +74,8 @@ public readonly record struct ActionBinding
     public bool IsVJoy => Kind is ActionOutputKind.VJoyButton or ActionOutputKind.VJoyAxis;
     public bool IsKeyboard => Kind == ActionOutputKind.Keyboard;
 
+    public static ActionBinding MouseLeft => new() { Kind = ActionOutputKind.MouseLeft, KeyName = "" };
+
     public static ActionBinding VJoyButton(int button)
     {
         if (button is < 1 or > 128)
@@ -98,6 +102,7 @@ public readonly record struct ActionBinding
         ActionOutputKind.VJoyButton => $"vjoy:button:{Button}",
         ActionOutputKind.VJoyAxis => $"vjoy:axis:{Axis}{(AxisDirection < 0 ? "-" : "+")}",
         ActionOutputKind.Keyboard => $"key:{KeyName}",
+        ActionOutputKind.MouseLeft => "mouse:left",
         _ => throw new InvalidOperationException(),
     };
 
@@ -106,6 +111,8 @@ public readonly record struct ActionBinding
         ActionOutputKind.VJoyButton => $"vJoy button {Button}",
         ActionOutputKind.VJoyAxis => $"vJoy {Axis} axis ({(AxisDirection < 0 ? "-" : "+")})",
         ActionOutputKind.Keyboard => $"key {KeyName}",
+        ActionOutputKind.MouseLeft => "left mouse button",
+        ActionOutputKind.Unavailable => "unavailable (fallback already bound)",
         _ => throw new InvalidOperationException(),
     };
 
@@ -130,6 +137,8 @@ public readonly record struct ActionBinding
             return VJoyAxis(axis.Axis, axis.Apply(1));
         }
 
+        if (trimmed.Equals("mouse:left", StringComparison.OrdinalIgnoreCase)) return MouseLeft;
+
         if (trimmed.StartsWith("key:", StringComparison.OrdinalIgnoreCase))
         {
             var keyText = trimmed["key:".Length..];
@@ -138,7 +147,7 @@ public readonly record struct ActionBinding
         }
 
         throw new FormatException(
-            $"Invalid output binding '{text}'. Use 'vjoy:button:<1..128>', 'vjoy:axis:<Axis>[+|-]', or 'key:<KeyName>'.");
+            $"Invalid output binding '{text}'. Use 'vjoy:button:<1..128>', 'vjoy:axis:<Axis>[+|-]', 'mouse:left', or 'key:<KeyName>'.");
     }
 }
 
@@ -156,6 +165,12 @@ public sealed class ActionOutput(IJoystickOutput? joystick, IKeyboardOutput? key
             case ActionOutputKind.VJoyAxis:
                 if (joystick is null) throw new InvalidOperationException($"vJoy output is required for {binding.Describe()}.");
                 joystick.SetAxis(binding.Axis, active ? binding.AxisDirection : 0);
+                break;
+            case ActionOutputKind.Unavailable:
+                break;
+            case ActionOutputKind.MouseLeft:
+                if (keyboard is not IMouseOutput mouse) throw new InvalidOperationException("Mouse output is unavailable.");
+                mouse.SetLeftButton(active);
                 break;
             case ActionOutputKind.Keyboard:
                 if (keyboard is null) throw new InvalidOperationException($"Keyboard output is required for {binding.Describe()}.");
@@ -180,6 +195,37 @@ public sealed record InputBindings
 
 public sealed record OutputBindings
 {
+    public bool HasAimAxes(IReadOnlyCollection<JoystickAxis> axes) =>
+        axes.Contains(TurretYaw.Axis) && axes.Contains(TurretPitch.Axis);
+
+    // Resolve only the missing controls. Keep the saved joystick profile for reconnection.
+    public OutputBindings WithFallbacks(IReadOnlyCollection<JoystickAxis> axes, int buttons)
+    {
+        ActionBinding Resolve(ActionBinding binding, ActionBinding fallback) => binding.Kind switch
+        {
+            ActionOutputKind.VJoyAxis when !axes.Contains(binding.Axis) => fallback,
+            ActionOutputKind.VJoyButton when binding.Button > buttons => fallback,
+            _ => binding,
+        };
+        // An automatic action must never press a key already assigned to a different turret action.
+        ActionBinding TurretFallback(ActionBinding binding, ActionBinding fallback)
+        {
+            var resolved = Resolve(binding, fallback);
+            if (binding == resolved) return resolved;
+            bool OccupiesFallback(ActionBinding other) => other.Kind == fallback.Kind && other.ScanCode == fallback.ScanCode;
+            if (OccupiesFallback(Fire) || OccupiesFallback(TargetHostile) || OccupiesFallback(RecenterTurret))
+                return new ActionBinding { Kind = ActionOutputKind.Unavailable, KeyName = "" };
+            return resolved;
+        }
+        return this with
+        {
+            Fire = TurretFallback(Fire, ActionBinding.MouseLeft),
+            WalkForward = Resolve(WalkForward, ActionBinding.Keyboard(ScanCodes.W, "W")),
+            TargetHostile = TurretFallback(TargetHostile, ActionBinding.Keyboard(ScanCodes.D5, "5")),
+            RecenterTurret = TurretFallback(RecenterTurret, ActionBinding.Keyboard(ScanCodes.C, "C")),
+        };
+    }
+
     public AxisBinding TurretYaw { get; init; } = new(JoystickAxis.X);
     public AxisBinding TurretPitch { get; init; } = new(JoystickAxis.Y);
     public ActionBinding Fire { get; init; } = ActionBinding.VJoyButton(1);

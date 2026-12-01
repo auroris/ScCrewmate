@@ -43,6 +43,12 @@ public interface IKeyboardOutput
     void KeyUp(ushort scanCode);
 }
 
+public interface IMouseOutput
+{
+    void MoveRelative(int dx, int dy);
+    void SetLeftButton(bool pressed);
+}
+
 /// <summary>Reports the title of the window that has keyboard focus.</summary>
 public interface IForegroundWindow
 {

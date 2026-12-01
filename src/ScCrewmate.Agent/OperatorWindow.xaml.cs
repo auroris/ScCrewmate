@@ -20,15 +20,22 @@ public partial class OperatorWindow : Window
     private readonly DispatcherTimer _refresh;
     private ControlBindings _profile;
     private VJoyDevice? _shownDevice;
+    private readonly Func<VJoyDriverAction, Task<string>>? _changeDriver;
+    private readonly Func<VJoyDriverNode[]> _inspectDriver;
+    private long _nextDriverCheck;
+    private bool _changingDriver;
     private readonly ComboBox _yaw = new(), _pitch = new(), _fire = new(), _walk = new(), _target = new(), _recenter = new();
     private CancellationTokenSource? _pulse;
     private BindingHelper? _helper;
     internal int? NextDevice { get; private set; }
 
     internal OperatorWindow(VJoyConnection connection, ControlBindings profile, bool startBinding, string diagnostics,
-        Func<string> activity, LocalAgentControls controls, Action stopRecording, Func<OutputBindings, ControlBindings> save)
+        Func<string> activity, LocalAgentControls controls, Action stopRecording, Func<OutputBindings, ControlBindings> save,
+        Func<VJoyDriverAction, Task<string>>? changeDriver = null, Func<VJoyDriverNode[]>? inspectDriver = null)
     {
         InitializeComponent();
+        _changeDriver = changeDriver;
+        _inspectDriver = inspectDriver ?? VJoyDriver.Inspect;
         (_connection, _profile, _activity, _controls, _stopRecording, _save) = (connection, profile, activity, controls, stopRecording, save);
         Diagnostics.Text = diagnostics;
         Diagnostics.Visibility = diagnostics.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
@@ -50,7 +57,7 @@ public partial class OperatorWindow : Window
             new Choice<BindingDelay>(delay, $"{(int)delay} seconds")), BindingDelay.None);
         Pages.SelectedIndex = (int)(startBinding ? OperatorPage.Binding : OperatorPage.Hotkeys);
         Refresh();
-        Notice.Text = $"Connected to vJoy device #{connection.Device.Id}.";
+        Closing += (_, e) => { if (_changingDriver) e.Cancel = true; };
         _refresh = new DispatcherTimer(TimeSpan.FromMilliseconds(200), DispatcherPriority.Background, (_, _) => Refresh(), Dispatcher);
         Closed += (_, _) => { _refresh.Stop(); CancelPulse(); };
     }
@@ -115,38 +122,96 @@ public partial class OperatorWindow : Window
 
     private void Refresh()
     {
-        var device = _connection.Device;
-        if (!ReferenceEquals(device, _shownDevice))
+        var device = _connection.Current;
+        if (!ReferenceEquals(device, _shownDevice) || _yaw.Items.Count == 0)
         {
             CancelPulse();
             _shownDevice = device;
-            DeviceName.Text = $"SC Crewmate  ·  vJoy #{device.Id}";
             FillMappings(device);
-            DrawDevice(device);
+            if (device is not null) DrawDevice(device);
+            else { AxisRows.Children.Clear(); ButtonBank.Children.Clear(); ButtonLegend.Children.Clear(); }
+            _nextDriverCheck = 0;
         }
-        bool connected = _connection.Connected;
-        SaveButton.IsEnabled = connected;
-        MappingRows.IsEnabled = connected;
-        DelayPicker.IsEnabled = AxisRows.IsEnabled = ButtonBank.IsEnabled = connected && _pulse is null;
+        bool connected = device is not null;
+        DeviceName.Text = connected && _profile.Outputs.HasAimAxes(device!.Axes)
+            ? $"Aim: vJoy #{device.Id}" : "Aim: mouse (game focus required)";
+        var active = _profile.Outputs.WithFallbacks(device?.Axes ?? [], device?.ButtonCount ?? 0);
+        ActiveBindings.Text = $"Fire: {active.Fire.Describe()}   ·   Walk: {active.WalkForward.Describe()}\n" +
+            $"Target: {active.TargetHostile.Describe()}   ·   Recenter: {active.RecenterTurret.Describe()}";
+        SaveButton.IsEnabled = MappingRows.IsEnabled = !_changingDriver;
+        if (!_changingDriver && Environment.TickCount64 >= _nextDriverCheck) RefreshDriverState();
+        DelayPicker.IsEnabled = AxisRows.IsEnabled = ButtonBank.IsEnabled = connected && !_changingDriver && _pulse is null;
         CancelButton.Visibility = _pulse is not null ? Visibility.Visible : Visibility.Collapsed;
         DeviceLight.Fill = connected ? (Brush)FindResource("Accent") : Brushes.DarkOrange;
         Activity.Text = _activity();
     }
 
-    private void FillMappings(VJoyDevice device)
+    private void RefreshDriverState()
     {
-        var axes = device.Axes.Order().ToArray();
+        _nextDriverCheck = Environment.TickCount64 + 2000;
+        try
+        {
+            var nodes = _inspectDriver();
+            bool disabled = nodes.Any(n => n.Disabled);
+            DriverWarning.Visibility = disabled ? Visibility.Visible : Visibility.Collapsed;
+            EnableVJoy.IsEnabled = nodes.Length == 0 || disabled;
+            DisableVJoy.IsEnabled = nodes.Any(n => !n.Disabled);
+        }
+        catch (InvalidOperationException error)
+        {
+            EnableVJoy.IsEnabled = DisableVJoy.IsEnabled = false;
+            Notice.Text = error.Message;
+        }
+    }
+
+    private void EnableDriver(object sender, RoutedEventArgs e) => ChangeDriver(VJoyDriverAction.Enable);
+    private void DisableDriver(object sender, RoutedEventArgs e) => ChangeDriver(VJoyDriverAction.Disable);
+
+    private async void ChangeDriver(VJoyDriverAction action)
+    {
+        if (_changingDriver || _changeDriver is null) return;
+        _changingDriver = true;
+        DeviceActions.IsEnabled = false;
+        try
+        {
+            CancelPulse();
+            Notice.Text = "Waiting for Windows device control…";
+            Notice.Text = await _changeDriver(action);
+        }
+        catch (System.ComponentModel.Win32Exception error) when (error.NativeErrorCode == 1223)
+        {
+            Notice.Text = "Elevation canceled.";
+        }
+        catch (Exception error)
+        {
+            Notice.Text = error.Message;
+        }
+        finally
+        {
+            _changingDriver = false;
+            DeviceActions.IsEnabled = true;
+            RefreshDriverState();
+            Refresh();
+        }
+    }
+
+    private void FillMappings(VJoyDevice? device)
+    {
+        var o = _profile.Outputs;
+        var axes = (device?.Axes ?? []).Concat(new[] { o.TurretYaw.Axis, o.TurretPitch.Axis }).Distinct().Order().ToArray();
         var steering = axes.SelectMany(a => new[] { new Choice<AxisBinding>(new(a), AxisName(a)),
             new Choice<AxisBinding>(new(a, true), $"{AxisName(a)}  ·  inverted") }).ToArray();
-        var o = _profile.Outputs;
         Choices(_yaw, steering, o.TurretYaw);
         Choices(_pitch, steering, o.TurretPitch);
-        var actions = Enumerable.Range(1, device.ButtonCount)
+        var actions = Enumerable.Range(1, device?.ButtonCount ?? 0)
             .Select(b => new Choice<ActionBinding>(ActionBinding.VJoyButton(b), $"Button {b}"))
             .Concat(axes.SelectMany(a => new[] { new Choice<ActionBinding>(ActionBinding.VJoyAxis(a, -1), $"{AxisName(a)} −"),
                 new Choice<ActionBinding>(ActionBinding.VJoyAxis(a), $"{AxisName(a)} +") }))
+            .Concat(new[] { o.Fire, o.WalkForward, o.TargetHostile, o.RecenterTurret }.Where(b => b.IsVJoy)
+                .Select(b => new Choice<ActionBinding>(b, b.Describe())))
+            .Append(new Choice<ActionBinding>(ActionBinding.MouseLeft, "Left mouse button"))
             .Concat(KeyCatalog.KeyboardOutputs.Concat(new[] { o.Fire, o.WalkForward, o.TargetHostile, o.RecenterTurret }.Where(b => b.IsKeyboard))
-                .Distinct().Select(b => new Choice<ActionBinding>(b, $"Keyboard  ·  {b.KeyName}"))).ToArray();
+                .Distinct().Select(b => new Choice<ActionBinding>(b, $"Keyboard  ·  {b.KeyName}"))).DistinctBy(choice => choice.Value).ToArray();
         Choices(_fire, actions, o.Fire);
         Choices(_walk, actions, o.WalkForward);
         Choices(_target, actions, o.TargetHostile);
@@ -169,7 +234,7 @@ public partial class OperatorWindow : Window
             };
             ControlBindings.ValidateOutputs(outputs);
             _profile = _save(outputs);
-            DrawDevice(_connection.Device);
+            if (_connection.Current is { } device) DrawDevice(device);
             SaveMessage.Text = "Saved and applied.";
         }
         catch (Exception error) when (error is FormatException or IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
@@ -236,10 +301,9 @@ public partial class OperatorWindow : Window
 
     private async Task PulseAsync(GameControl control)
     {
-        if (_pulse is not null || !_connection.Connected || Pages.SelectedIndex != (int)OperatorPage.Binding) return;
+        if (_changingDriver || _pulse is not null || _connection.Current is not { } device || Pages.SelectedIndex != (int)OperatorPage.Binding) return;
         using var cancellation = new CancellationTokenSource();
         _pulse = cancellation;
-        var device = _connection.Device;
         var startDelay = (BindingDelay)DelayPicker.SelectedValue;
         var helper = new BindingHelper(device, new StatusWriter(message =>
             Dispatcher.InvokeAsync(() => { if (_pulse == cancellation) PulseMessage.Text = message.Trim(); })),
@@ -323,8 +387,8 @@ public partial class OperatorWindow : Window
         CancelPulse();
         try { _controls.SetChoosingDevice(true); _stopRecording(); }
         catch (VJoyOutputException error) { Notice.Text = error.Message; }
-        var selected = DevicePicker.Choose(_connection.Device.Id, this);
-        if (selected.HasValue && selected != _connection.Device.Id)
+        var selected = DevicePicker.Choose(_connection.Id, this);
+        if (selected.HasValue && selected != _connection.Id)
         {
             NextDevice = selected;
             Close();

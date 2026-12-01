@@ -113,7 +113,13 @@ jobs:
           Compress-Archive -LiteralPath $files.FullName -DestinationPath $zipPath -Force
           $unpacked = Join-Path $env:RUNNER_TEMP 'sc-unpacked'
           Expand-Archive -LiteralPath $zipPath -DestinationPath $unpacked
-          foreach ($asset in 'models/hud-yolo11n-crop512.onnx', 'onnxruntime.dll', 'DirectML.dll') {
+          $requiredFiles = @(
+            'models/hud-yolo11n-crop512.onnx', 'models/LICENSE-AGPL-3.0.txt'
+            'onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'DirectML.dll'
+            'vjoy/vJoySetup_v2.2.2.0_Win10_Win11.exe', 'vjoy/LICENSE.txt'
+            'controls.example.json', 'README.md', 'LICENSE'
+          )
+          foreach ($asset in $requiredFiles) {
             if (!(Test-Path -LiteralPath (Join-Path $unpacked $asset) -PathType Leaf)) { throw "Missing packaged file: $asset" }
           }
           foreach ($exe in 'crewmate.exe', 'crewmate-debug.exe') {
